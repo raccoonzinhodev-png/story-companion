@@ -1,3 +1,4 @@
+import type { Conflict } from "./verify";
 import { ItemView, MarkdownView, Notice, TFile, WorkspaceLeaf, setIcon } from "obsidian";
 import type { EditorView } from "@codemirror/view";
 import type StoryCompanion from "./main";
@@ -17,8 +18,12 @@ export type PanelResult =
 	| { kind: "continuity"; file: TFile; issues: { quote: string; problem: string; source: string; suggestion: string }[] }
 	| { kind: "finish"; file: TFile; summary: string; conflicts: string[]; facts: { subject: string; kind: string; fact: string; isNew: boolean; added?: string }[] }
 	| { kind: "changes"; rootPath: string; instruction: string; title?: string; notes?: { area: string; note: string }[]; items: ChangeItem[]; failed: string[]; stamp: string; stopped: boolean }
-	| { kind: "bookcheck"; rootPath: string; checks: BookChecks; chapters: number }
+	| { kind: "conflicts"; rootPath: string; conflicts: Conflict[] }
+	| { kind: "bookcheck"; rootPath: string; checks: BookChecks; chapters: number; stuckBreaks: number }
 	| { kind: "ideas"; file: TFile | null; request: string; ideas: { title: string; idea: string; why: string }[] };
+
+/** The last book review, kept in the plugin's data. */
+export interface SavedReview { at: string; result: Extract<PanelResult, { kind: "changes" }> }
 
 const LABEL: Record<string, string> = { spelling: "Spelling", grammar: "Grammar", punctuation: "Punctuation", dialogue: "Dialogue", style: "Style" };
 
@@ -116,6 +121,11 @@ export class CompanionPanel extends ItemView {
 		const r = this.result;
 		if (!r) {
 			box.createDiv({ cls: "sc-muted", text: "Select a passage and choose \"Improve passage\", or run any action above on the open chapter." });
+			const saved = this.plugin.settings.lastReview, left = this.plugin.reviewLeft();
+			if (saved && left) {
+				const row = box.createDiv({ cls: "sc-buttons" });
+				this.button(row, `Reopen the book review of ${saved.at.slice(0, 10)} (${left} left)`, false, () => this.show(saved.result));
+			}
 			return;
 		}
 		const title = (t: string) => {
@@ -208,6 +218,9 @@ export class CompanionPanel extends ItemView {
 			case "changes":
 				this.renderChanges(box, r, title);
 				break;
+			case "conflicts":
+				this.renderConflicts(box, r, title);
+				break;
 			case "bookcheck":
 				this.renderBookCheck(box, r, title);
 				break;
@@ -247,6 +260,17 @@ export class CompanionPanel extends ItemView {
 			const f = this.app.vault.getAbstractFileByPath(n.path);
 			if (f instanceof TFile) this.button(row, "Show", false, () => this.reveal(f, n.full.slice(0, 80)));
 		}
+		if (r.stuckBreaks) {
+			box.createDiv({ cls: "sc-sub", text: `Scene breaks stuck to the text (${r.stuckBreaks})` });
+			box.createDiv({ cls: "sc-muted", text: "A \"* * *\" sits inside a paragraph, so it doesn't show as a scene break here. Export separates them by itself; this fixes your notes too." });
+			const row = box.createDiv({ cls: "sc-buttons" });
+			this.button(row, "Put them on their own line", true, async () => {
+				const n = await this.plugin.fixBreaks(r.rootPath);
+				r.stuckBreaks = 0;
+				new Notice(`${n} paragraphs fixed. The originals are in Backups.`);
+				this.renderResult();
+			});
+		}
 		box.createDiv({ cls: "sc-sub", text: `Chapter titles used twice (${c.duplicateTitles.length})` });
 		if (!c.duplicateTitles.length) box.createDiv({ cls: "sc-muted", text: "Every title is different." });
 		for (const d of c.duplicateTitles) box.createDiv({ cls: "sc-item", text: `"${d.title}": ${d.names.join(", ")}` });
@@ -276,6 +300,29 @@ export class CompanionPanel extends ItemView {
 	private askButton(box: HTMLElement) {
 		const row = box.createDiv({ cls: "sc-buttons" });
 		this.button(row, "Ask the AI to apply these…", true, () => { this.plugin.changeDialog("Apply the suggestions from the review."); });
+	}
+
+	private renderConflicts(box: HTMLElement, r: Extract<PanelResult, { kind: "conflicts" }>, title: (t: string) => void) {
+		title(r.conflicts.length ? `Your notes disagree (${r.conflicts.length})` : "Your notes agree");
+		if (!r.conflicts.length) {
+			box.createDiv({ cls: "sc-feedback", text: "No contradictions found between the overview, the story bible and the chapter summaries." });
+			return;
+		}
+		box.createDiv({ cls: "sc-muted", text: "Pairs of statements that can't both be true. Chapters written on top of them come out wrong, so decide which side is right. The AI then proposes the changes that make everything agree, and you approve them." });
+		for (const c of r.conflicts) {
+			const item = box.createDiv({ cls: "sc-item" });
+			item.createSpan({ cls: "sc-badge", text: `${c.topic || "Contradiction"}${c.certain ? "" : " (maybe)"}` });
+			if (c.question) item.createDiv({ text: c.question });
+			for (const [label, side] of [["A", c.a], ["B", c.b]] as const) {
+				item.createDiv({ cls: "sc-sub-small", text: `${label}: ${side.claim}${side.where ? ` (${side.where})` : ""}` });
+				item.createDiv({ cls: "sc-quote", text: side.quote });
+			}
+			const row = item.createDiv({ cls: "sc-buttons" });
+			const done = () => { r.conflicts = r.conflicts.filter((x) => x !== c); this.renderResult(); };
+			this.button(row, "A is right", true, () => { done(); void this.plugin.resolveConflict(r.rootPath, c, "a"); });
+			this.button(row, "B is right", true, () => { done(); void this.plugin.resolveConflict(r.rootPath, c, "b"); });
+			this.button(row, "Both fine, ignore", false, () => { done(); this.plugin.ignoreConflict(r.rootPath, c); });
+		}
 	}
 
 	private renderChanges(box: HTMLElement, r: Extract<PanelResult, { kind: "changes" }>, title: (t: string) => void) {
@@ -315,7 +362,7 @@ export class CompanionPanel extends ItemView {
 				}
 			}
 			const item = box.createDiv({ cls: i.state ? "sc-item sc-done" : "sc-item" });
-			if (i.kind) item.createSpan({ cls: "sc-badge", text: ({ bible: "Doesn't match the bible", plan: "Plan", misplaced: "Belongs to another chapter", writing: "Writing", note: "Leftover note", title: "New title" } as Record<string, string>)[i.kind] ?? i.kind });
+			if (i.kind) item.createSpan({ cls: "sc-badge", text: ({ bible: "Doesn't match the bible", plan: "Plan", misplaced: "Belongs to another chapter", writing: "Writing", repeat: "Told twice", handoff: "Chapter break", note: "Leftover note", title: "New title" } as Record<string, string>)[i.kind] ?? i.kind });
 			item.createDiv({ cls: "sc-quote", text: i.quote });
 			if (i.manual) {
 				if (i.reason) item.createDiv({ text: i.reason });

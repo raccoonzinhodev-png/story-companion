@@ -1,23 +1,28 @@
 import { Editor, MarkdownView, Notice, Plugin, TFile, TFolder, WorkspaceLeaf } from "obsidian";
 import type { EditorView } from "@codemirror/view";
-import { AiClient, Usage } from "./ai";
+import { AiClient, NO_KEY, Usage } from "./ai";
+import { separateBreaks } from "./book";
+import { fitNotes, movePaths, withoutFactsFrom } from "./context";
 import { DEFAULT_SETTINGS, Settings, SettingsTab } from "./settings";
 import { LiveHost, checkerOf, liveExtension } from "./live";
-import { CompanionPanel, PANEL_VIEW, PanelResult, editorView } from "./panel";
+import { CompanionPanel, PANEL_VIEW, PanelResult, SavedReview, editorView } from "./panel";
 import { BrainstormModal, NewStoryModal } from "./modals";
 import * as P from "./prompts";
 import { PlacedIssue, RawIssue, arr, cut, findQuote, dropConflicting, hash, obj, objs, placeIssues, chapterFromReply, proseBlocks, proseOnly, str, strs } from "./text";
-import { BIBLE, ImportedMeta, addFact, appendToStory, bibleNames, chapterFiles, contextBlock, createImportedStory, storyContext, storyRoot, writeReconstruction, writeStory } from "./story";
+import { BIBLE, ImportedMeta, StoryContext, addFact, appendToStory, bibleNames, chapterFiles, contextBlock, createImportedStory, readLimits, setReadSize, storyContext, storyRoot, writeReconstruction, writeStory } from "./story";
 import { IMPORT_EXTENSIONS, ImportModal, ImportRequest } from "./importer";
 import { ChapterAnalysis, chapterFacts, digest, parseAnalysis } from "./analysis";
 import { storyNote } from "./publish";
 import { CoverModal, ExportModal, PUBLISH, excerpt, marketingNote, saveStoryMeta, storyMeta, writeText } from "./publish";
 import { TUTORIAL, TUTORIAL_NAME } from "./tutorial";
 import { ChangeItem, ChangeModal, ChangeRequest, ConfirmModal, Question, QuestionsModal, ReviewModal, ReviewOptions, Scope, applyChanges, filesForScope, stamp } from "./changes";
+import { Corpus, Entry, Violation, applyEdits, buildCorpus, localChecks, mentioned, nameHints, nameMatcher, normalizeForProof, partsOf, passagesMentioning, proofHolds, relatedEvidence, touchesInserted, validConflicts, withoutFlipFlops, conflictKey } from "./verify";
+import type { Conflict } from "./verify";
+import { styleChecks, endingOf } from "./style";
 import { ChapterText, BookChecks, checkBook, overused, scrubNotes, strayNotes } from "./bookcheck";
 
 /** Bump REVIEW_VERSION when the review itself gets a new kind of check: chapters reviewed by the old version are then reviewed again. */
-const REVIEW_VERSION = 2;
+const REVIEW_VERSION = 5;
 const reviewKey = (raw: string) => `${hash(raw)}|r${REVIEW_VERSION}`;
 
 export default class StoryCompanion extends Plugin {
@@ -31,6 +36,7 @@ export default class StoryCompanion extends Plugin {
 
 	async onload() {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) as Partial<Settings> | null);
+		setReadSize(this.settings.readSize);
 		this.ai = new AiClient(() => this.settings, (u) => this.addUsage(u));
 		this.addSettingTab(new SettingsTab(this.app, this));
 		this.registerView(PANEL_VIEW, (leaf) => new CompanionPanel(leaf, this));
@@ -50,6 +56,7 @@ export default class StoryCompanion extends Plugin {
 			if (leaf?.view instanceof MarkdownView) this.lastView = leaf.view;
 			this.panel()?.renderLive();
 		}));
+		this.registerEvent(this.app.vault.on("rename", (f, old) => this.onRename(f.path, old)));
 		this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
 			if (file instanceof TFile && IMPORT_EXTENSIONS.includes(file.extension.toLowerCase()) && file.extension.toLowerCase() !== "md")
 				menu.addItem((i) => i.setTitle("Import as a Story Companion story").setIcon("book-open").onClick(() => this.importBook(file)));
@@ -72,7 +79,13 @@ export default class StoryCompanion extends Plugin {
 		this.addCommand({ id: "marketing-pack", name: "Create the marketing pack", callback: () => this.withStory((root) => this.marketing(root)) });
 		this.addCommand({ id: "write-chapter-ai", name: "Write this chapter with AI (empty chapters only)", callback: () => this.writeThisChapter() });
 		this.addCommand({ id: "write-all-ai", name: "Write all remaining empty chapters with AI", callback: () => this.withStory((root) => void this.writeRemaining(root)) });
+		this.addCommand({ id: "check-notes", name: "Check my notes for contradictions (bible, overview, chapter summaries)", callback: () => this.withStory((root) => void this.checkNotes(root)) });
 		this.addCommand({ id: "review-book", name: "Review the whole book (what is written so far)", callback: () => this.withStory((root) => this.reviewBook(root)) });
+		this.addCommand({ id: "reopen-review", name: "Reopen the last book review", callback: async () => {
+			const saved = this.settings.lastReview;
+			if (!saved) { new Notice("There is no saved book review yet."); return; }
+			(await this.openPanel()).show(saved.result);
+		} });
 		this.addCommand({ id: "book-checks", name: "Check the book for repeated phrases, repeated titles and leftover notes (free)", callback: () => this.withStory((root) => void this.bookChecks(root)) });
 		this.addCommand({ id: "change-story", name: "Ask the AI to change the story (chapters, whole book or bible)", callback: () => this.changeDialog() });
 		this.addCommand({ id: "answer-questions", name: "Answer the story's open questions", callback: () => this.withStory((root) => void this.answerQuestions(root)) });
@@ -88,7 +101,24 @@ export default class StoryCompanion extends Plugin {
 
 	onunload() { if (this.saveTimer !== null) { window.clearTimeout(this.saveTimer); void this.saveData(this.settings); } }
 
-	async saveSettings() { await this.saveData(this.settings); this.panel()?.renderLive(); }
+	/** How many requests big jobs send at the same time. */
+	private get lanes(): number { return Math.min(6, Math.max(1, Math.round(this.settings.parallel) || 3)); }
+
+	/** A renamed chapter or story keeps its review history (otherwise the next review would pay for it again). */
+	private onRename(path: string, old: string) {
+		const s = this.settings;
+		let moved = false;
+		for (const map of [s.reviewHash, s.reviewLog, s.conflictSeen, s.conflictIgnored] as Record<string, unknown>[]) moved = movePaths(map, old, path) || moved;
+		const r = s.lastReview?.result;
+		const to = (p: string) => p === old || p.startsWith(old + "/") ? path + p.slice(old.length) : p;
+		if (r) { r.rootPath = to(r.rootPath); for (const i of r.items) i.path = to(i.path); moved = true; }
+		if (moved) this.saveSoon();
+	}
+
+	/** Passages of the last book review that are still open. */
+	reviewLeft(): number { return this.settings.lastReview?.result.items.filter((i) => !i.state).length ?? 0; }
+
+	async saveSettings() { setReadSize(this.settings.readSize); await this.saveData(this.settings); this.panel()?.renderLive(); }
 
 	private saveSoon() {
 		if (this.saveTimer !== null) return;
@@ -127,6 +157,7 @@ export default class StoryCompanion extends Plugin {
 			enabledFor: (file) => this.settings.liveCheck && this.ai.ready && !!file &&
 				(this.settings.liveEverywhere || !!storyRoot(this.app, file)),
 			delayMs: () => this.settings.liveDelayMs,
+			maxAtOnce: () => this.lanes,
 			cached: (text) => this.cache.get(hash(text)),
 			isIgnored: (key) => this.settings.ignored.includes(key),
 			ignore: (key) => this.ignore(key),
@@ -162,7 +193,7 @@ export default class StoryCompanion extends Plugin {
 	private checkWholeNote() {
 		const a = this.activeCm();
 		if (!a) { new Notice("Open a note first."); return; }
-		if (!this.ai.ready) { new Notice("Add your DeepSeek API key in Settings → Story Companion first."); return; }
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
 		if (!this.liveHost().enabledFor(a.mv.file)) {
 			new Notice("This note isn't in a story folder. Turn on \"Check every note\" in settings, or plan a story first.");
 			return;
@@ -176,7 +207,7 @@ export default class StoryCompanion extends Plugin {
 
 	panel(): CompanionPanel | null {
 		const leaf = this.app.workspace.getLeavesOfType(PANEL_VIEW)[0];
-		return leaf ? (leaf.view as CompanionPanel) : null;
+		return leaf && leaf.view instanceof CompanionPanel ? leaf.view : null;          // a panel restored with the workspace may still be a placeholder until it's loaded
 	}
 
 	async openPanel(): Promise<CompanionPanel> {
@@ -186,13 +217,15 @@ export default class StoryCompanion extends Plugin {
 			if (!leaf) throw new Error("Couldn't open the companion panel.");
 			await leaf.setViewState({ type: PANEL_VIEW, active: true });
 		}
+		await leaf.loadIfDeferred();
 		await this.app.workspace.revealLeaf(leaf);
-		return leaf.view as CompanionPanel;
+		if (!(leaf.view instanceof CompanionPanel)) throw new Error("Couldn't open the companion panel.");
+		return leaf.view;
 	}
 
 	/** Run an action: show "Thinking…" in the panel, then the result or a friendly error. */
 	private async run(title: string, work: () => Promise<PanelResult | null>) {
-		if (!this.ai.ready) { new Notice("Add your DeepSeek API key in Settings → Story Companion first."); return; }
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
 		const panel = await this.openPanel();
 		panel.show({ kind: "loading", title });
 		try {
@@ -265,12 +298,18 @@ export default class StoryCompanion extends Plugin {
 		if (!c.root) { new Notice("Continuity needs a story folder with a Story Bible. Plan a story first."); return; }
 		const root = c.root;
 		void this.run(`Checking continuity of ${c.file.basename}`, async () => {
-			const ctx = contextBlock(await storyContext(this.app, root, c.file, c.text, true));
-			const res = obj(await this.ai.json(P.continuityPrompt(this.settings.feedbackLanguage),
-				`${ctx}\n\nCHAPTER "${c.file.basename}":\n${proseOnly(c.text)}`, { maxTokens: 6000, temperature: 0.1 }));
+			const ctx = await storyContext(this.app, root, c.file, c.text, true);
+			const chapters = chapterFiles(this.app, root);
+			let previous = "";
+			for (let i = chapters.findIndex((f) => f.path === c.file.path) - 1; i >= 0 && !previous; i--) {
+				const p = proseOnly(await this.app.vault.read(chapters[i])).trim();
+				if (p) previous = `END OF THE PREVIOUS CHAPTER ("${chapters[i].basename}"):\n${p.slice(-3000)}`;
+			}
+			// the same three-layer audit the AI's own chapters get (whole chapter, one narrow pass per character and place, free checks); it only reports
+			const found = await this.auditChapter(root, c.file, proseOnly(c.text), contextBlock(ctx), previous, await this.bibleEntries(root, c.file), ctx.earlier, await this.earlierCorpus(root, c.file));
 			return {
 				kind: "continuity", file: c.file,
-				issues: objs(res.issues).filter((i) => str(i.quote)).map((i) => ({ quote: str(i.quote), problem: str(i.problem), source: str(i.source), suggestion: str(i.suggestion) })),
+				issues: found.filter((i) => i.quote).map((i) => ({ quote: i.quote, problem: i.problem, source: i.source, suggestion: i.fix ?? "" })),
 			};
 		});
 	}
@@ -326,7 +365,7 @@ export default class StoryCompanion extends Plugin {
 
 	/** Ask the AI for edits across notes, then show them for review (or apply them right away, with backups). */
 	private async changeStory(root: TFolder, req: ChangeRequest, current: TFile | null, suggestions: string) {
-		if (!this.ai.ready) { new Notice("Add your DeepSeek API key in Settings → Story Companion first."); return; }
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
 		if (this.changing || this.writing) { new Notice("The AI is already busy with another request."); return; }
 		const files = await filesForScope(this.app, root, req.scope, current);
 		if (!files.length) { new Notice("There is nothing to change in that selection."); return; }
@@ -374,7 +413,7 @@ export default class StoryCompanion extends Plugin {
 					done++; progress();
 				}
 			};
-			await Promise.all([worker(), worker(), worker()]);
+			await Promise.all(Array.from({ length: this.lanes }, worker));
 			const items = found.flat();
 			const st = stamp();
 			if (req.auto && items.length) {
@@ -408,22 +447,13 @@ export default class StoryCompanion extends Plugin {
 		const chapters = await this.chapterTexts(root);
 		if (!chapters.length) { new Notice("There are no written chapters to check yet."); return; }
 		const panel = await this.openPanel();
-		panel.show({ kind: "bookcheck", rootPath: root.path, checks: checkBook(chapters), chapters: chapters.length });
+		panel.show({ kind: "bookcheck", rootPath: root.path, checks: checkBook(chapters), chapters: chapters.length, stuckBreaks: this.stuckBreaks(chapters).length });
 	}
 
 	/** The bible notes of the characters and places named in a chapter (so the check compares against exactly those). */
-	private async bibleEntriesIn(root: TFolder, text: string): Promise<string> {
-		const low = text.toLowerCase();
-		let out = "";
-		for (const d of ["Characters", "Places"]) {
-			const dir = this.app.vault.getAbstractFileByPath(`${root.path}/${BIBLE}/${d}`);
-			if (!(dir instanceof TFolder)) continue;
-			for (const f of dir.children) {
-				if (!(f instanceof TFile) || f.extension !== "md" || !low.includes(f.basename.toLowerCase())) continue;
-				out += `### ${d}/${f.basename}\n${(await this.app.vault.cachedRead(f)).trim()}\n\n`;
-			}
-		}
-		return out ? `\n\nBIBLE ENTRIES OF THE CHARACTERS AND PLACES IN THIS CHAPTER (check the chapter against these first):\n${cut(out, 14000)}` : "";
+	private async bibleEntriesIn(root: TFolder, text: string, except: TFile | null = null, title = "BIBLE ENTRIES OF THE CHARACTERS AND PLACES IN THIS CHAPTER (check the chapter against these first)"): Promise<string> {
+		const here = mentioned(await this.bibleEntries(root, except), text);
+		return here.length ? `\n\n${title}:\n${fitNotes(here.map((e) => ({ title: `${e.kind}/${e.name}`, text: e.text.trim() })), readLimits().entries)}` : "";
 	}
 
 	/** New titles for chapters that share one: the first keeps it, the later ones get a fresh title (a change to the "# Title" line). */
@@ -448,11 +478,24 @@ export default class StoryCompanion extends Plugin {
 	async suggestTitles(rootPath: string): Promise<void> {
 		const root = this.app.vault.getAbstractFileByPath(rootPath);
 		if (!(root instanceof TFolder)) throw new Error("The story folder is gone.");
-		if (!this.ai.ready) throw new Error("Add your DeepSeek API key in Settings → Story Companion first.");
+		if (!this.ai.ready) throw new Error(NO_KEY);
 		const chapters = await this.chapterTexts(root);
 		const checks = checkBook(chapters);
 		const items = await this.proposeRetitles(chapters, checks);
 		(await this.openPanel()).show({ kind: "changes", rootPath, title: `New chapter titles (${items.length})`, instruction: "Titles used twice get a new title for the later chapter. The file name keeps the old title; only the heading changes.", items, failed: [], stamp: stamp(), stopped: false });
+	}
+
+	/** Lines with a scene break stuck to the text, as changes that put it on its own line. */
+	private stuckBreaks(chapters: { path?: string; name: string; raw: string }[]): ChangeItem[] {
+		return chapters.flatMap((c) => c.raw.split("\n").filter((l) => !/^[>#|]/.test(l) && separateBreaks(l).length > 1)
+			.map((l) => ({ path: c.path ?? "", name: c.name, quote: l, replacement: separateBreaks(l).join("\n\n"), reason: "" })));
+	}
+
+	/** Put every stuck scene break of the book on its own line (originals are backed up). Returns how many. */
+	async fixBreaks(rootPath: string): Promise<number> {
+		const root = this.app.vault.getAbstractFileByPath(rootPath);
+		if (!(root instanceof TFolder)) throw new Error("The story folder is gone.");
+		return (await applyChanges(this.app, root, this.stuckBreaks(await this.chapterTexts(root)), stamp())).done;
 	}
 
 	/** Remove a leftover note from a chapter (the original is backed up first). */
@@ -462,7 +505,7 @@ export default class StoryCompanion extends Plugin {
 	}
 
 	private reviewBook(root: TFolder) {
-		if (!this.ai.ready) { new Notice("Add your DeepSeek API key in Settings → Story Companion first."); return; }
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
 		if (this.changing || this.writing) { new Notice("The AI is already busy with another request."); return; }
 		void (async () => {
 			const all = await this.chapterTexts(root);
@@ -492,6 +535,7 @@ export default class StoryCompanion extends Plugin {
 		const failed: string[] = [];
 		try {
 			const lang = this.settings.feedbackLanguage;
+			const corpus = buildCorpus(all.map((c) => ({ name: c.name, text: c.text })));          // the real wording of every chapter, to look details up in
 			const checks = checkBook(all);                      // free: measured on the whole book
 			let next = 0;
 			const worker = async () => {
@@ -505,10 +549,16 @@ export default class StoryCompanion extends Plugin {
 						const ctx = contextBlock(await storyContext(this.app, root, f, text, true));
 						const log = this.settings.reviewLog[f.path] ?? [];
 						const handled = log.length ? `\n\nALREADY HANDLED IN EARLIER REVIEWS (the author applied or declined these; don't raise them again, and don't suggest further changes to them):\n${log.slice(-25).map((x) => `- "${x.slice(0, 120)}"`).join("\n")}` : "";
-						const present = await this.bibleEntriesIn(root, c.text);
-						const res = obj(await this.ai.json(P.bookChapterReviewPrompt(lang, log.length > 0, opt.wording), `${ctx}${handled}${present}\n\nCHAPTER "${f.basename}":\n${cut(c.text, 60000)}`,
+						const present = await this.bibleEntriesIn(root, c.text, f);
+						const k = all.indexOf(c);                                      // only chapters BEFORE this one count as established
+						const ev = relatedEvidence(corpus, c.text, 40, 9000, k);
+						const earlierText = ev ? `\n\nEARLIER TEXT (the real wording of earlier chapters that relates to this chapter; what it states is canon):\n${ev}` : "";
+						const material = `${ctx}${handled}${present}\n${relatedEvidence(corpus, c.text, 400, 400000, k)}\n${c.text}`;
+						const res = obj(await this.ai.json(P.bookChapterReviewPrompt(lang, log.length > 0, opt.wording), `${ctx}${handled}${present}${earlierText}\n\nCHAPTER "${f.basename}":\n${cut(c.text, 60000)}`,
 							{ maxTokens: opt.wording ? 6000 : 3500, temperature: 0.2, patient: true }));
+						const toJudge: { quote: string; problem: string; proof: string; item: ChangeItem }[] = [];
 						for (const e of objs(res.issues)) {
+							if (str(e.type) !== "writing" && !proofHolds(str(e.proof), material)) continue;        // a contradiction with no verbatim proof is invented canon
 							const quote = str(e.quote), del = e.delete === true;
 							let suggestion = del ? "" : str(e.suggestion);
 							if (!quote.trim() || quote === suggestion || !findQuote(text, quote)) continue;
@@ -516,8 +566,12 @@ export default class StoryCompanion extends Plugin {
 							if (strayNotes(quote).length === 0) suggestion = scrubNotes(suggestion).text;       // never paste a note to the author into the book
 							const q = quote.trim();
 							if (log.some((x) => x.includes(q) || (x.length >= 30 && q.includes(x)))) continue;     // already handled
-							found[i].push({ path: f.path, name: f.basename, quote, replacement: suggestion, reason: str(e.problem), kind: str(e.type, "writing"), manual: !del && !suggestion.trim() });
+							const item: ChangeItem = { path: f.path, name: f.basename, quote, replacement: suggestion, reason: str(e.problem), kind: str(e.type, "writing"), manual: !del && !suggestion.trim() };
+							// "bible" and "plan" contradictions get a strict second reading; a misplaced scene is removed paragraph by paragraph, so those aren't split up
+							if (item.kind === "bible" || item.kind === "plan") toJudge.push({ quote, problem: item.reason, proof: str(e.proof), item });
+							else found[i].push(item);
 						}
+						for (const j of await this.judgeIssues(toJudge, c.text)) found[i].push(j.item);
 						this.settings.reviewHash[f.path] = reviewKey(c.raw);
 					} catch (e) {
 						const msg = (e as Error).message;
@@ -529,7 +583,10 @@ export default class StoryCompanion extends Plugin {
 			};
 			// the first request alone: it makes DeepSeek cache the story bible, so the others read it at the cheaper cached rate
 			if (written.length) await worker();
-			await Promise.all([worker(), worker(), worker()]);
+			await Promise.all(Array.from({ length: this.lanes }, worker));
+			const seams = await this.seamItems(all, written);          // where chapters meet: an event told twice, a jump in place or state
+			found.push(seams.items);
+			failed.push(...seams.failed);
 			let notes: { area: string; note: string }[] = [];
 			const measured = measuredText(checks);
 			if (measured) notes.push({ area: "Counted (free)", note: measured });
@@ -549,9 +606,11 @@ export default class StoryCompanion extends Plugin {
 			if (checks.duplicateTitles.length && !this.stopChanging) {
 				try { items.unshift(...await this.proposeRetitles(all, checks)); } catch (e) { failed.push(`New titles: ${(e as Error).message}`); }
 			}
-			panel.show({ kind: "changes", rootPath: root.path, title: `Book review (${items.length} passages)`, notes,
+			const result: SavedReview["result"] = { kind: "changes", rootPath: root.path, title: `Book review (${items.length} passages)`, notes,
 				instruction: `${done} of ${written.length} chapters reviewed${skipped.length ? `; ${skipped.length} unchanged since the last review skipped (free)` : ""}. ${opt.wording ? "With wording suggestions." : "Contradictions and real mistakes only."}`,
-				items, failed, stamp: stamp(), stopped: this.stopChanging });
+				items, failed, stamp: stamp(), stopped: this.stopChanging };
+			if (items.length || notes.length) { this.settings.lastReview = { at: new Date().toISOString(), result }; await this.saveData(this.settings); }        // reviewed chapters are skipped next time, so the result must not be lost
+			panel.show(result);
 		} catch (e) {
 			panel.show({ kind: "error", title: "Book review", message: (e as Error).message });
 		} finally {
@@ -560,12 +619,86 @@ export default class StoryCompanion extends Plugin {
 		}
 	}
 
+	/**
+	 * The seam between each chapter and the next: the same event narrated twice, or a character/time/state that jumps at the break.
+	 * Each report needs a verbatim proof from the other chapter and passes the second reader.
+	 */
+	seamStats = { read: 0, badProof: 0, judged: 0, kept: 0 };
+	private async seamItems(all: (ChapterText & { file: TFile; raw: string })[], written: (ChapterText & { file: TFile; raw: string })[]): Promise<{ items: ChangeItem[]; failed: string[] }> {
+		const items: ChangeItem[] = [], failed: string[] = [];
+		const lang = this.settings.feedbackLanguage;
+		const todo: number[] = [];
+		const stats = { read: 0, badProof: 0, judged: 0, kept: 0 };
+		this.seamStats = stats;
+		for (let k = 0; k + 1 < all.length; k++) if (written.includes(all[k]) || written.includes(all[k + 1])) todo.push(k);
+		let next = 0;
+		const worker = async () => {
+			for (;;) {
+				const k = todo[next++];
+				if (k === undefined || this.stopChanging) return;
+				const a = all[k], b = all[k + 1];
+				const tailA = a.text.slice(-3500), headB = b.text.slice(0, 5000);
+				try {
+					// three independent readings (the AI misses a seam now and then); the second reader throws out what isn't real
+					const readings: Record<string, unknown>[] = [];
+					for (const temperature of [0, 0.3, 0.6]) {
+						const res = obj(await this.ai.json(P.seamReviewPrompt(lang),
+							`END OF CHAPTER A ("${a.file.basename}"):\n${tailA}\n\nSTART OF CHAPTER B ("${b.file.basename}"):\n${headB}`,
+							{ maxTokens: 3000, temperature, patient: true }));
+						readings.push(...objs(res.issues));
+					}
+					const cands: { quote: string; problem: string; proof: string; item: ChangeItem; text: string }[] = [];
+					for (const e of readings) {
+						const type = str(e.type) === "repeat" ? "repeat" : "handoff";
+						const targetIsA = str(e.target).toUpperCase() === "A";
+						const tgt = targetIsA ? a : b, other = targetIsA ? b : a;
+						const shown = targetIsA ? tailA : headB, otherShown = targetIsA ? headB : tailA;
+						stats.read++;
+						if (!proofHolds(str(e.proof), otherShown)) { stats.badProof++; continue; }
+						const edits = objs(e.edits).slice(0, 8).map((x) => ({ quote: str(x.quote), replacement: str(x.replacement) }))
+							.filter((x) => x.quote.trim() && x.quote !== x.replacement && findQuote(tgt.text, x.quote) && findQuote(shown, x.quote))
+							.filter((x) => !cands.some((c) => c.item.path === tgt.file.path && (c.quote.includes(x.quote) || x.quote.includes(c.quote))));        // the other reading already covers this spot
+						void other;
+						edits.forEach((x, n) => {
+							if (strayNotes(x.quote).length === 0) x.replacement = scrubNotes(x.replacement).text;
+							const item: ChangeItem = { path: tgt.file.path, name: tgt.file.basename, quote: x.quote, replacement: x.replacement, reason: n === 0 ? str(e.problem) : `${str(e.problem)} (part ${n + 1} of ${edits.length})`, kind: type };
+							cands.push({ quote: x.quote, problem: str(e.problem), proof: str(e.proof), item, text: tgt.text });
+						});
+					}
+					// the second reader judges the first edit of each report; the others stand or fall with it
+					const byText = new Map<string, typeof cands>();
+					for (const c of cands) byText.set(c.text, [...(byText.get(c.text) ?? []), c]);
+					for (const group of byText.values()) {
+						const firsts = group.filter((c) => !c.item.reason.includes(" (part "));
+						// the second reader decides contradictions (handoff); a retold event has its proof and quotes checked verbatim, which is all a judge could add
+						const judged = await this.judgeIssues(firsts.filter((c) => c.item.kind === "handoff"), group[0].text);
+						const reps = firsts.filter((c) => c.item.kind === "repeat");
+						const real = new Set<string>(reps.map((c) => c.problem));
+						if (reps.length) {
+							try {
+								const body = reps.map((c, n) => `ITEM ${n + 1}\nAUDITOR'S CLAIM: ${c.problem}\nPASSAGE TO CHANGE: ${c.quote}\nTHE OTHER CHAPTER SAYS: ${c.proof}`).join("\n\n");
+								const res = obj(await this.ai.json(P.seamJudgePrompt(), `END OF A ("${a.file.basename}"):\n${tailA}\n\nSTART OF B ("${b.file.basename}"):\n${headB}\n\n${body}`, { maxTokens: 1500, temperature: 0, patient: true }));
+								for (const v of objs(res.verdicts)) { const c = reps[Number(v.id) - 1]; if (c && v.real !== true) real.delete(c.problem); }
+							} catch { /* the judge couldn't be reached: keep these */ }
+						}
+						const kept = new Set([...judged.map((c) => c.problem), ...real]);
+						stats.judged += firsts.length; stats.kept += kept.size;
+						for (const c of group) if (kept.has(c.problem) && !items.some((x) => x.path === c.item.path && x.quote === c.item.quote)) items.push(c.item);
+					}
+				} catch (e) { failed.push(`${a.file.basename} → ${b.file.basename}: ${(e as Error).message}`); if (/API key|balance/i.test((e as Error).message)) this.stopChanging = true; }
+			}
+		};
+		await Promise.all(Array.from({ length: this.lanes }, worker));
+		// one edit per spot: drop overlapping quotes
+		return { items, failed };
+	}
+
 	/** A passage the review left for the author to decide: have the AI rewrite the CHAPTER so it agrees with the bible. */
 	async fixInChapter(rootPath: string, item: ChangeItem): Promise<void> {
 		const root = this.app.vault.getAbstractFileByPath(rootPath);
 		const file = this.app.vault.getAbstractFileByPath(item.path);
 		if (!(root instanceof TFolder) || !(file instanceof TFile)) throw new Error("The chapter is gone.");
-		if (!this.ai.ready) throw new Error("Add your DeepSeek API key in Settings → Story Companion first.");
+		if (!this.ai.ready) throw new Error(NO_KEY);
 		const text = await this.app.vault.read(file);
 		const ctx = contextBlock(await storyContext(this.app, root, file, text, true));
 		const res = obj(await this.ai.json(P.fixPassagePrompt(this.settings.feedbackLanguage),
@@ -577,13 +710,14 @@ export default class StoryCompanion extends Plugin {
 		item.replacement = rep;
 		item.manual = false;
 		if (str(res.note)) item.reason = `${item.reason}\n→ ${str(res.note)}`;
+		this.saveSoon();
 	}
 
 	/** The chapter is right: propose edits to the story bible (one call over all its notes). Returns the new items. */
 	async fixInBible(rootPath: string, item: ChangeItem): Promise<ChangeItem[]> {
 		const root = this.app.vault.getAbstractFileByPath(rootPath);
 		if (!(root instanceof TFolder)) throw new Error("The story folder is gone.");
-		if (!this.ai.ready) throw new Error("Add your DeepSeek API key in Settings → Story Companion first.");
+		if (!this.ai.ready) throw new Error(NO_KEY);
 		const files = await filesForScope(this.app, root, "bible", null);
 		const texts = new Map<string, string>();
 		let notes = "";
@@ -609,6 +743,7 @@ export default class StoryCompanion extends Plugin {
 		if (!(root instanceof TFolder)) throw new Error("The story folder is gone.");
 		const res = await applyChanges(this.app, root, items, st);
 		for (const i of items) if (i.state === "applied" && i.replacement.trim().length >= 20) this.logReviewed(i.path, i.replacement);
+		this.saveSoon();
 		return res;
 	}
 
@@ -627,7 +762,7 @@ export default class StoryCompanion extends Plugin {
 	private async answerQuestions(root: TFolder) {
 		const story = this.app.vault.getAbstractFileByPath(`${root.path}/Story.md`);
 		if (!(story instanceof TFile)) { new Notice("This story has no Story.md note."); return; }
-		if (!this.ai.ready) { new Notice("Add your DeepSeek API key in Settings → Story Companion first."); return; }
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
 		const lines = (await this.app.vault.read(story)).split("\n");
 		const start = lines.findIndex((l) => /^##\s+Questions to decide\s*$/i.test(l.trim()));
 		const questions: Question[] = [];
@@ -652,6 +787,78 @@ export default class StoryCompanion extends Plugin {
 			})()).open();
 	}
 
+	// ---------- contradictions inside the story's own notes ----------
+
+	/** The contradictions between the overview, the bible and the chapter summaries (the ones the author has not dismissed). */
+	private async findConflicts(root: TFolder): Promise<{ conflicts: Conflict[]; fingerprint: string }> {
+		const material = contextBlock(await storyContext(this.app, root, null));
+		const res = obj(await this.ai.json(P.notesConflictsPrompt(this.settings.feedbackLanguage), material, { maxTokens: 5000, temperature: 0, patient: true }));
+		const ignored = new Set(this.settings.conflictIgnored[root.path] ?? []);
+		return { conflicts: validConflicts(arr(res.conflicts), material).filter((c) => !ignored.has(conflictKey(c))), fingerprint: hash(material) };
+	}
+
+	private async checkNotes(root: TFolder) {
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
+		const panel = await this.openPanel();
+		panel.show({ kind: "loading", title: "Checking your notes for contradictions…" });
+		try {
+			const { conflicts, fingerprint } = await this.findConflicts(root);
+			if (!conflicts.some((c) => c.certain)) { this.settings.conflictSeen[root.path] = fingerprint; this.saveSoon(); }
+			panel.show({ kind: "conflicts", rootPath: root.path, conflicts });
+		} catch (e) { panel.show({ kind: "error", title: "Checking the notes", message: (e as Error).message }); }
+	}
+
+	/**
+	 * Before the AI writes chapters: do the notes it will build on agree with each other? If not, the author decides first
+	 * (or goes ahead anyway). Checked once per state of the notes. A check that can't run never blocks writing.
+	 */
+	private async preflight(root: TFolder): Promise<boolean> {
+		if (!this.settings.verifyDrafts || !this.ai.ready) return true;
+		let found: { conflicts: Conflict[]; fingerprint: string };
+		try {
+			const material = contextBlock(await storyContext(this.app, root, null));
+			if (this.settings.conflictSeen[root.path] === hash(material)) return true;
+			new Notice("Checking your notes for contradictions first…");
+			found = await this.findConflicts(root);
+		} catch { return true; }
+		const sure = found.conflicts.filter((c) => c.certain);      // only the clear ones hold writing up; the rest are in "Check my notes for contradictions"
+		if (!sure.length) { this.settings.conflictSeen[root.path] = found.fingerprint; this.saveSoon(); return true; }
+		const panel = await this.openPanel();
+		panel.show({ kind: "conflicts", rootPath: root.path, conflicts: sure });
+		const go = await new Promise<boolean>((resolve) => {
+			new ConfirmModal(this.app, "Your notes disagree with each other", `${sure.length} contradiction${sure.length === 1 ? "" : "s"} found, for example: ${sure.slice(0, 3).map((c) => c.topic || c.question).join("; ")}. Chapters written on top of them will come out wrong. They are listed in the side panel: decide which side is right first, or write anyway.`, "Write anyway", () => resolve(true), () => resolve(false)).open();
+		});
+		if (go) { this.settings.conflictSeen[root.path] = found.fingerprint; this.saveSoon(); }
+		return go;
+	}
+
+	/** After a run of AI chapters: do the notes (bible and the new chapter summaries) still agree with each other? Quiet when they do. */
+	private async afterWriting(root: TFolder) {
+		try {
+			const { conflicts } = await this.findConflicts(root);
+			const sure = conflicts.filter((c) => c.certain);
+			if (!sure.length) return;
+			const panel = await this.openPanel();
+			panel.show({ kind: "conflicts", rootPath: root.path, conflicts: sure });
+			new Notice(`The new chapters left ${sure.length} contradiction${sure.length === 1 ? "" : "s"} in your notes. They're listed in the side panel.`, 10000);
+		} catch { /* a check that can't run is not worth interrupting for */ }
+	}
+
+	/** The author says which side is right: the AI proposes the edits that make every note and chapter agree (the author approves them). */
+	async resolveConflict(rootPath: string, c: Conflict, pick: "a" | "b") {
+		const root = this.app.vault.getAbstractFileByPath(rootPath);
+		if (!(root instanceof TFolder)) return;
+		const right = pick === "a" ? c.a : c.b, wrong = pick === "a" ? c.b : c.a;
+		await this.changeStory(root, {
+			instruction: `The story's notes contradicted each other about "${c.topic}". The author has decided: "${right.claim}" is RIGHT (${right.where}: "${right.quote}"). Make everything agree with it: change every passage that says "${wrong.claim}" (${wrong.where}: "${wrong.quote}") or that depends on it. Don't touch passages that already agree.`,
+			scope: "all", auto: false, useSuggestions: false }, null, "");
+	}
+
+	ignoreConflict(rootPath: string, c: Conflict) {
+		(this.settings.conflictIgnored[rootPath] ??= []).push(conflictKey(c));
+		this.saveSoon();
+	}
+
 	// ---------- chapters written by the AI (only when asked, only into empty chapters) ----------
 
 	private writing = false;
@@ -662,22 +869,26 @@ export default class StoryCompanion extends Plugin {
 		if (!c) return;
 		if (!c.root) { new Notice("This needs a story folder with a Story Bible. Plan a story first."); return; }
 		if (proseOnly(c.text).trim()) { new Notice("This chapter already has text. The AI only writes chapters that are still empty, so your own writing is never replaced."); return; }
-		if (this.writing) { new Notice("A chapter is already being written."); return; }
+		if (this.writing || this.changing) { new Notice("The AI is already busy with another request."); return; }
 		const file = c.file, root = c.root;
-		void this.run(`Writing ${file.basename}`, async () => {
-			this.writing = true;
-			try { await this.draftChapter(root, file); } finally { this.writing = false; }
-			new Notice(`${file.basename} is written. It's marked as an AI draft: read it and make it your own.`, 8000);
-			return null;
-		});
+		void (async () => {
+			if (!(await this.preflight(root))) return;
+			await this.run(`Writing ${file.basename}`, async () => {
+				this.writing = true;
+				try { await this.draftChapter(root, file); } finally { this.writing = false; }
+				new Notice(`${file.basename} is written. It's marked as an AI draft: read it and make it your own.`, 8000);
+				return null;
+			});
+		})();
 	}
 
 	private async writeRemaining(root: TFolder) {
-		if (!this.ai.ready) { new Notice("Add your DeepSeek API key in Settings → Story Companion first."); return; }
-		if (this.writing) { new Notice("Chapters are already being written."); return; }
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
+		if (this.writing || this.changing) { new Notice("The AI is already busy with another request."); return; }
 		const todo: TFile[] = [];
 		for (const f of chapterFiles(this.app, root)) if (!proseOnly(await this.app.vault.read(f)).trim()) todo.push(f);
 		if (!todo.length) { new Notice("Every chapter already has text. Nothing to write."); return; }
+		if (!(await this.preflight(root))) return;
 		const go = await new Promise<boolean>((resolve) => {
 			new ConfirmModal(this.app, "Write all remaining chapters", `${todo.length} empty chapter${todo.length === 1 ? "" : "s"} will be drafted one after another (about ${this.settings.chapterWords} words each). It takes a few minutes per chapter and uses your DeepSeek balance; you can stop at any time and continue later.`, "Start writing", () => resolve(true), () => resolve(false)).open();
 		});
@@ -701,13 +912,21 @@ export default class StoryCompanion extends Plugin {
 			for (const f of todo) {
 				if (this.stopWriting) break;
 				show(`Writing ${f.basename} (${done + 1} of ${todo.length})…`);
-				await this.draftChapter(root, f);
+				const left = await this.draftChapter(root, f, (m) => show(`${m} (${done + 1} of ${todo.length})`));
 				done++;
+				// a mistake in a chapter carries into every later one: when the fact check left something open, the author decides
+				if (left > 0 && f !== todo[todo.length - 1] && !this.stopWriting) {
+					const keep = await new Promise<boolean>((resolve) => {
+						new ConfirmModal(this.app, "A chapter has facts to check", `${f.basename} is written, but the fact check could not settle ${left} thing${left === 1 ? "" : "s"} in it (listed in a warning box at the top of the chapter). The next chapters would be built on it, so a mistake would carry forward. "Keep writing" goes on; "Cancel" stops here so you can fix it first (nothing is lost: run "Write all" again to continue).`, "Keep writing", () => resolve(true), () => resolve(false)).open();
+					});
+					if (!keep) this.stopWriting = true;
+				}
 			}
 			notice.hide();
 			new Notice(this.stopWriting
 				? `Stopped: ${done} of ${todo.length} chapters written.`
 				: `All ${done} chapters are written. They're marked as AI drafts: read them and make them your own.`, 10000);
+			if (done > 0 && this.settings.verifyDrafts) void this.afterWriting(root);
 		} catch (e) {
 			notice.hide();
 			new Notice(`Writing stopped after ${done} chapter${done === 1 ? "" : "s"}, ${todo.length - done} still empty: ${(e as Error).message}\n\nNothing is lost. Run "Write all remaining empty chapters with AI" again to continue. (Tap to dismiss.)`, 0);
@@ -718,16 +937,21 @@ export default class StoryCompanion extends Plugin {
 	}
 
 	/** Draft one empty chapter from the plan, the bible, the earlier chapters and a sample of the author's own voice. */
-	private async draftChapter(root: TFolder, file: TFile) {
+	/** Returns how many facts the fact check could not settle (0 = clean). */
+	private async draftChapter(root: TFolder, file: TFile, step?: (m: string) => void): Promise<number> {
 		const text = await this.app.vault.read(file);
-		if (proseOnly(text).trim()) return;                    // written meanwhile: never overwrite
+		if (proseOnly(text).trim()) return 0;                 // written meanwhile: never overwrite
 		const ctx = await storyContext(this.app, root, file, text, true);
 		const chapters = chapterFiles(this.app, root);
 		const idx = chapters.findIndex((f) => f.path === file.path);
-		let previous = "";
+		let previous = "", threadsBefore: string[] = [], prevEnding = "";
 		for (let i = idx - 1; i >= 0 && !previous; i--) {
 			const p = proseOnly(await this.app.vault.read(chapters[i])).trim();
-			if (p) previous = `END OF THE PREVIOUS CHAPTER ("${chapters[i].basename}"):\n${p.slice(-3000)}`;
+			if (!p) continue;
+			prevEnding = endingOf(p);
+			threadsBefore = strs(obj(this.app.metadataCache.getFileCache(chapters[i])?.frontmatter)["open-threads"]);
+			const end = str(obj(this.app.metadataCache.getFileCache(chapters[i])?.frontmatter)["end-state"]).trim();
+			previous = `END OF THE PREVIOUS CHAPTER ("${chapters[i].basename}"):\n${p.slice(-3000)}${end ? `\n\nWHERE THE PREVIOUS CHAPTER LEFT THINGS (continue from exactly here): ${end}` : ""}`;
 		}
 		let voice = "";
 		for (const f of chapters) {
@@ -743,27 +967,88 @@ export default class StoryCompanion extends Plugin {
 			if (list.length) avoid = `OVERUSED PHRASES AND SENTENCE OPENERS IN THE BOOK SO FAR (do not use any of them in this chapter):\n${list.map((x) => `- "${x}"`).join("\n")}`;
 		}
 		const words = this.settings.chapterWords || 2500;
-		const ask = async (again = false) => obj(await this.ai.json(P.writeChapterPrompt(words),
-			[contextBlock(ctx), previous, voice, avoid, `WRITE THE CHAPTER "${file.basename}": put its complete prose (about ${words} words) in the "chapter" field.`,
+		// the facts about everyone in this chapter's plan go LAST, right before the instruction, where the model weighs them most
+		const canon = await this.bibleEntriesIn(root, `${file.basename}\n${ctx.plan}\n${previous}`, file, "CANON CHECKLIST: what the bible says about the characters and places of this chapter. Every detail you state about them must match this");
+		// the real wording of earlier chapters about the places, objects and people this chapter's plan names (summaries lose these details)
+		const corpus = await this.earlierCorpus(root, file);
+		const evidence = relatedEvidence(corpus, `${file.basename}\n${ctx.plan}\n${previous}`, 30, 6000);
+		const earlierText = evidence ? `THE REAL WORDING OF EARLIER CHAPTERS THAT RELATES TO THIS CHAPTER (what it states is canon: keep to it):\n${evidence}` : "";
+		const setups = threadsBefore.length ? `OPEN SETUPS BEFORE THIS CHAPTER (promises already made to the reader):\n${threadsBefore.map((t) => `- ${t}`).join("\n")}` : "";
+		const ask = async (again = false, extra = "") => obj(await this.ai.json(P.writeChapterPrompt(words),
+			[contextBlock(ctx), previous, voice, avoid, earlierText, setups, canon, `WRITE THE CHAPTER "${file.basename}": put its complete prose (about ${words} words) in the "chapter" field.`,
+				extra,
 				again && `Your previous reply had no chapter text (the "chapter" field was only a title or far too short). Write the whole chapter now.`].filter(Boolean).join("\n\n"),
-			{ maxTokens: Math.min(16000, Math.round(words * 2.4) + 1500), temperature: 0.8, patient: true }));
-		let res = await ask();
-		let chapter = scrubNotes(chapterFromReply(res)).text;
-		if (chapter.length < 200) { res = await ask(true); chapter = scrubNotes(chapterFromReply(res)).text; }       // one quiet retry: an empty reply is usually a one-off
-		if (chapter.length < 200) {
-			console.warn("Story Companion: empty chapter reply:", this.ai.lastReply.slice(0, 1500));
-			throw new Error(`The AI didn't return any chapter text for ${file.basename}, twice in a row (its reply had: ${Object.keys(res).join(", ") || "nothing"}). This can happen when the plan has a sensitive scene. Try again, or open the developer console (Ctrl+Shift+I) and send me the "empty chapter reply" line.`);
+			{ maxTokens: Math.min(16000, Math.round(words * 2.4) + 1700), temperature: 0.65, patient: true }));
+		const generate = async (extra = "") => {
+			let res = await ask(false, extra);
+			let chapter = scrubNotes(chapterFromReply(res)).text;
+			if (chapter.length < 200) { res = await ask(true, extra); chapter = scrubNotes(chapterFromReply(res)).text; }       // one quiet retry: an empty reply is usually a one-off
+			if (chapter.length < 200) {
+				console.warn("Story Companion: empty chapter reply:", this.ai.lastReply.slice(0, 1500));
+				throw new Error(`The AI didn't return any chapter text for ${file.basename}, twice in a row (its reply had: ${Object.keys(res).join(", ") || "nothing"}). This can happen when the plan has a sensitive scene. Try again, or open the developer console (Ctrl+Shift+I) and send me the "empty chapter reply" line.`);
+			}
+			return { res, chapter };
+		};
+		// up to two drafts: when the fact check can't settle a draft, the chapter is written once more with those errors named, and the better draft is kept
+		let best: { res: Record<string, unknown>; chapter: string; left: Violation[]; checked: boolean; changed: boolean } | null = null;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const extra = best ? `A PREVIOUS DRAFT OF THIS CHAPTER GOT THESE FACTS WRONG. Don't repeat them; check every detail against the canon:\n${best.left.map((v) => `- ${v.problem}`).join("\n")}` : "";
+			let g: Awaited<ReturnType<typeof generate>>;
+			try { g = await generate(extra); } catch (e) { if (best) break; throw e; }        // a failed second try must not lose the first draft
+			let cand = { ...g, left: [] as Violation[], checked: false, changed: false };
+			if (this.settings.verifyDrafts) {
+				const v = await this.verifyAndRepair(root, file, g.chapter, ctx, previous, step, corpus);
+				cand = { ...g, chapter: v.text, left: v.left, checked: v.checked, changed: v.changed };
+			}
+			if (!best || cand.left.length < best.left.length) best = cand;
+			if (!this.settings.verifyDrafts || !best.left.length || best.left.some((v) => v.unchecked)) break;
 		}
-		const summary = str(res.summary).trim();
+		if (!best) throw new Error("No chapter was written.");
+		const res = best.res;
+		let left = best.left, checked = best.checked, changedText = best.changed;
+		let chapter = best.chapter;
+		// the writing-habit check: stock words, "not X but Y", the same ending as last chapter. One light edit pass; kept only if the facts still hold
+		const habits = styleChecks(chapter, prevEnding);
+		if (habits.length && !left.some((v) => v.unchecked)) {
+			try {
+				step?.(`Polishing the prose of ${file.basename}…`);
+				const pol = obj(await this.ai.json(P.polishChapterPrompt(),
+					`PROBLEMS FOUND:\n${habits.slice(0, 14).map((h, i) => `${i + 1}. ${h.quote ? `QUOTE: ${h.quote}\n   ` : ""}PROBLEM: ${h.problem}`).join("\n")}\n\nCHAPTER "${file.basename}":\n${chapter}`,
+					{ maxTokens: Math.min(12000, Math.round(chapter.length / 2) + 1500), temperature: 0.4, patient: true }));
+				const polished = applyEdits(chapter, objs(pol.edits).map((e) => ({ quote: str(e.quote), replacement: str(e.replacement) })), findQuote);
+				if (polished.applied) {
+					const next = scrubNotes(polished.text).text;
+					if (this.settings.verifyDrafts) {
+						const v = await this.verifyAndRepair(root, file, next, ctx, previous, step, corpus);
+						// the polished text is kept only when it is at least as clean as the unpolished one
+						if (v.left.length <= left.length) { chapter = v.text; left = v.left; checked = v.checked; changedText = true; }
+					} else { chapter = next; changedText = true; }
+				}
+			} catch { /* the polish is a bonus: the checked chapter stands */ }
+		}
+		let summary = str(res.summary).trim();
+		let endState = str(res.endState).trim();
+		let facts = objs(res.facts).slice(0, 8);
+		let threads = strs(res.threads).slice(0, 12);
+		// the summary, end state and new facts are read from the FINAL text, so a fact the repairs removed never reaches the bible
+		if (this.settings.verifyDrafts && changedText) {
+			step?.(`Recording ${file.basename}…`);
+			const rec = await this.recordChapter(root, file, chapter, ctx, threadsBefore);
+			if (rec) { summary = rec.summary; endState = rec.endState; facts = rec.facts; threads = rec.threads; } else { summary = ""; endState = ""; facts = []; threads = []; }
+		}
 		let wrote = false;
 		await this.app.vault.process(file, (t) => {
 			if (proseOnly(t).trim()) return t;                   // the author started writing while we waited
 			wrote = true;
-			return `${t.replace(/\s*$/, "")}\n\n> [!note] AI draft\n> Written by Story Companion from your plan. Read it and make it your own.\n\n${chapter}\n`;
+			const warn = left.length
+				? `\n\n> [!warning]- Check these facts (${left.length})\n> The fact check could not settle these. Fix them, or update the bible if the chapter is right, then delete this box.\n${left.map((v) => `> - ${v.quote ? `"${v.quote.replace(/\s+/g, " ").slice(0, 160)}": ` : ""}${v.problem.replace(/\s+/g, " ")}`).join("\n")}`
+				: "";
+			return `${t.replace(/\s*$/, "")}\n\n> [!note] AI draft\n> Written by Story Companion from your plan. Read it and make it your own.${warn}\n\n${chapter}\n`;
 		});
-		if (!wrote) return;
+		if (!wrote) return 0;
 		// what the chapter established goes into the bible, so the next chapters are written with it (this is what keeps a long book from drifting)
-		for (const f of objs(res.facts).slice(0, 8)) {
+		// facts go into the bible only from a chapter that passed: an unsettled claim must not become canon
+		for (const f of left.length ? [] : facts) {
 			if (!str(f.subject).trim() || !str(f.fact).trim()) continue;
 			try { await addFact(this.app, root, { subject: str(f.subject).trim(), kind: str(f.kind, "world"), fact: str(f.fact).trim() }, file); } catch { /* a fact that can't be filed isn't worth stopping for */ }
 		}
@@ -771,7 +1056,191 @@ export default class StoryCompanion extends Plugin {
 			fm["ai-written"] = true;
 			fm.status = "ai draft";
 			if (summary) fm.summary = summary;
+			if (endState) fm["end-state"] = endState;
+			if (threads.length) fm["open-threads"] = threads;
+			if (this.settings.verifyDrafts) fm["fact-check"] = left.length ? `${left.length} to check` : checked ? "passed" : "not checked";
 		});
+		return left.filter((v) => !v.unchecked).length;
+	}
+
+	/** The prose of every chapter before this one, indexed by sentence, so the audit can look up the real earlier wording of a detail. */
+	private async earlierCorpus(root: TFolder, file: TFile): Promise<Corpus> {
+		const out: { name: string; text: string }[] = [];
+		for (const f of chapterFiles(this.app, root)) {
+			if (f.path === file.path) break;
+			out.push({ name: f.basename, text: proseOnly(await this.app.vault.cachedRead(f)) });
+		}
+		return buildCorpus(out);
+	}
+
+	/** All characters and places of the bible with their notes. */
+	private async bibleEntries(root: TFolder, except: TFile | null = null): Promise<Entry[]> {
+		const out: Entry[] = [];
+		for (const kind of ["Characters", "Places"]) {
+			const dir = this.app.vault.getAbstractFileByPath(`${root.path}/${BIBLE}/${kind}`);
+			const folders = dir instanceof TFolder ? [dir] : [];
+			for (const d of folders) for (const f of d.children) {                 // `folders` grows while walking: notes in subfolders count too
+				if (f instanceof TFolder) folders.push(f);
+				else if (f instanceof TFile && f.extension === "md") out.push({ name: f.basename, text: withoutFactsFrom(await this.app.vault.cachedRead(f), except?.basename ?? null), kind });
+			}
+		}
+		return out;
+	}
+
+	/**
+	 * Audit a drafted chapter against everything established, fix the errors with minimal edits, and audit again.
+	 * Up to 3 repair rounds. What can't be fixed is returned in `left` (and shown in the chapter), never hidden.
+	 */
+	private async verifyAndRepair(root: TFolder, file: TFile, chapter: string, ctx: StoryContext, previous: string, step?: (m: string) => void, known?: Corpus): Promise<{ text: string; left: Violation[]; checked: boolean; changed: boolean }> {
+		const lang = this.settings.feedbackLanguage;
+		const entries = await this.bibleEntries(root, file);
+		const corpus = known ?? await this.earlierCorpus(root, file);
+		const base = contextBlock(ctx);
+		let text = chapter, changed = false;
+		let issues: Violation[] = [];
+		const replaced: string[] = [];                          // what earlier rounds replaced, to notice a repair that flips it back
+		const inserted: string[] = [];                          // what earlier rounds wrote, to notice the audit disagreeing with our own fix
+		const DISAGREE = " (The story's own notes seem to disagree about this: decide which is right. It was not changed again.)";
+		for (let round = 0; round <= 3; round++) {
+			step?.(round ? `Checking ${file.basename} again (round ${round + 1})…` : `Fact-checking ${file.basename}…`);
+			try {
+				issues = await this.auditChapter(root, file, text, base, previous, entries, ctx.earlier, corpus);
+			} catch (e) {
+				return { text, left: [{ quote: "", problem: `The fact check could not run (${(e as Error).message}). Run "Check this chapter's continuity" yourself.`, source: "", certainty: "ai", unchecked: true }], checked: false, changed };
+			}
+			if (!issues.length) return { text, left: [], checked: true, changed };
+			// the audit flags a sentence our own repair wrote: the sources contradict each other, so stop rewriting and leave it to the author
+			if (touchesInserted(issues, inserted).length) { issues = issues.map((v) => ({ ...v, problem: v.problem.endsWith(DISAGREE) ? v.problem : v.problem + DISAGREE })); break; }
+			if (round === 3) break;
+			step?.(`Fixing ${issues.length} fact error${issues.length === 1 ? "" : "s"} in ${file.basename}…`);
+			const list = issues.map((v, i) => `${i + 1}. ${v.quote ? `QUOTE: ${v.quote}\n   ` : ""}PROBLEM: ${v.problem}${v.source ? `\n   ESTABLISHED IN: ${v.source}` : ""}${v.fix ? `\n   SUGGESTED FIX: ${v.fix}` : ""}`).join("\n");
+			const present = await this.bibleEntriesIn(root, text, file);
+			let rep: Record<string, unknown>;
+			try { rep = obj(await this.ai.json(P.repairChapterPrompt(lang), `${base}${present}\n\nERRORS FOUND IN THE CHAPTER:\n${list}\n\nCHAPTER "${file.basename}":\n${text}`,
+				{ maxTokens: Math.min(16000, Math.round(text.length / 2) + 1500), temperature: 0.2, patient: true }));
+			} catch (e) {                                       // the repair failed: keep the chapter and list what was found, don't throw the draft away
+				console.warn("Story Companion: the repair could not run:", (e as Error).message);
+				break;
+			}
+			const proposed = objs(rep.edits).map((e) => ({ quote: str(e.quote), replacement: str(e.replacement) }));
+			// a repair that would put back what an earlier round removed means the sources disagree: stop and leave it to the author
+			const { keep, contested } = withoutFlipFlops(proposed, replaced);
+			const r = applyEdits(text, keep, findQuote);
+			for (const e of keep) { const n = normalizeForProof(e.quote); if (n.length >= 15) replaced.push(n); }
+			for (const e of keep) { const n = normalizeForProof(e.replacement); if (n.length >= 8) inserted.push(n); }
+			if (contested) { issues = issues.map((v) => ({ ...v, problem: v.problem + DISAGREE })); break; }       // the repair wanted to undo an earlier one: stop
+			if (!r.applied) break;                              // nothing could be applied: stop, don't loop
+			text = scrubNotes(r.text).text;
+			changed = true;
+		}
+		return { text, left: issues, checked: false, changed };
+	}
+
+	/**
+	 * One audit, three layers: the AI's claim-by-claim pass over the whole chapter, a narrow pass for each character and
+	 * place in it (only their passages against only their facts), and free local checks. Returns real, located problems only.
+	 */
+	private async auditChapter(root: TFolder, file: TFile, text: string, base: string, previous: string, entries: Entry[], earlier: string, corpus: Corpus): Promise<Violation[]> {
+		const here = mentioned(entries, text);
+		const local = [...localChecks(text, here.filter((e) => e.kind === "Characters")), ...nameHints(text, entries)];
+		const present = await this.bibleEntriesIn(root, text, file);
+		const hints = local.length ? `\n\nSOFTWARE FOUND THESE POSSIBLE ERRORS (confirm each against the established facts; report the real ones):\n${local.map((v) => `- "${v.quote}": ${v.problem}`).join("\n")}` : "";
+		const lang = this.settings.feedbackLanguage;
+		const out: Violation[] = [];
+		// everything the auditor was given: an error is only accepted when its "proof" is copied from this (invented canon is dropped)
+		const material = `${base}\n${previous}${present}\n${relatedEvidence(corpus, text, 400, 400000)}\n${text}`;
+		const take = (list: Record<string, unknown>[]) => {
+			for (const e of list) {
+				const quote = str(e.quote), problem = str(e.problem);
+				if (!problem || !proofHolds(str(e.proof), material)) continue;
+				if (quote && !findQuote(text, quote)) continue;         // a quote that isn't in the chapter is a hallucinated error
+				if (!quote && str(e.type) !== "plan") continue;         // only a missing plan event may have no place in the text
+				const q = quote.replace(/\s+/g, " ").trim();
+				if (q && out.some((o) => { const oq = o.quote.replace(/\s+/g, " ").trim(); return oq && (oq.includes(q) || q.includes(oq)); })) continue;      // already reported
+				out.push({ quote, problem, source: str(e.source), certainty: "ai", fix: str(e.fix), proof: str(e.proof) });
+			}
+		};
+		const evidence = relatedEvidence(corpus, text);
+		const earlierText = evidence ? `\n\nEARLIER TEXT (the real wording of earlier chapters that relates to this chapter; what it states is canon):\n${evidence}` : "";
+		const res = obj(await this.ai.json(P.verifyChapterPrompt(lang),
+			`${base}${earlierText}\n\n${previous}${present}${hints}\n\nCHAPTER "${file.basename}" (audit this):\n${text}`,
+			{ maxTokens: 7000, temperature: 0, patient: true }));
+		take(objs(res.issues));
+		// focused passes: each part of a long chapter on its own, so every sentence gets full attention (a failed one is skipped)
+		const parts = partsOf(text);
+		if (parts.length >= 2) for (let i = 0; i < parts.length; i += this.lanes) {
+			const batch = await Promise.all(parts.slice(i, i + this.lanes).map(async (part, k) => {
+				const ev = relatedEvidence(corpus, part, 25, 6000);
+				try {
+					const r = obj(await this.ai.json(P.verifyPartPrompt(lang),
+						`${base}${ev ? `\n\nEARLIER TEXT (the real wording of earlier chapters that relates to this part; what it states is canon):\n${ev}` : ""}\n\n${previous}${present}${hints}\n\nFULL CHAPTER "${file.basename}" (context only):\n${text}\n\nFOCUS PART ${i + k + 1} OF ${parts.length} (audit this):\n${part}`,
+						{ maxTokens: 4000, temperature: 0, patient: true }));
+					return objs(r.issues).filter((e) => !str(e.quote) || part.includes(str(e.quote).slice(0, 60)) || !!findQuote(part, str(e.quote)));
+				} catch { return []; }
+			}));
+			for (const list of batch) take(list);
+		}
+		// one narrow pass per character or place, the most present first (a failed one is skipped: the whole-chapter pass above has already run)
+		const queue = here.map((e) => ({ e, ...passagesMentioning(text, e) })).filter((x) => x.count > 0).sort((a, b) => b.count - a.count).slice(0, 8);
+		const earlierLines = earlier.split("\n");
+		for (let i = 0; i < queue.length; i += this.lanes) {
+			const batch = await Promise.all(queue.slice(i, i + this.lanes).map(async ({ e, text: passages }) => {
+				const re = nameMatcher(e.name);
+				const lines = earlierLines.filter((l) => l.search(re) >= 0).join("\n");
+				const ev = relatedEvidence(corpus, passages, 20, 5000);
+				try {
+					const r = obj(await this.ai.json(P.verifyEntityPrompt(lang),
+						`ESTABLISHED ABOUT "${e.name}" (${e.kind === "Places" ? "place" : "character"}):\n${cut(e.text.trim(), 6000)}\n\nEARLIER CHAPTERS, LINES THAT MENTION THEM:\n${cut(lines, 6000) || "(none)"}${ev ? `\n\nEARLIER TEXT (real wording that relates to these passages):\n${ev}` : ""}\n\n${previous ? `${cut(previous, 3500)}\n\n` : ""}PASSAGES OF THE NEW CHAPTER "${file.basename}" THAT MENTION THEM:\n${passages}`,
+						{ maxTokens: 2500, temperature: 0, patient: true }));
+					return objs(r.issues);
+				} catch { return []; }
+			}));
+			for (const list of batch) take(list);
+		}
+		// an independent strict second reader rejects the reports that don't truly clash, so correct text is never "repaired"
+		const kept = await this.judgeIssues(out, text);
+		// colours that contradict the bible are certain, even when the AI missed them
+		for (const v of local) {
+			if (v.certainty !== "certain") continue;
+			if (kept.some((o) => o.quote && (o.quote.includes(v.quote) || v.quote.includes(o.quote)))) continue;
+			kept.push(v);
+		}
+		return kept;
+	}
+
+	/**
+	 * A strict second reader over reported contradictions (each with its quote and proof): returns only the ones that really clash.
+	 * Reports without a quote (a missing plan event) pass. If the judge can't be reached, nothing is dropped.
+	 */
+	private async judgeIssues<T extends { quote: string; problem: string; proof?: string }>(list: T[], text: string): Promise<T[]> {
+		const judged = list.filter((v) => v.quote && v.proof);
+		if (!judged.length) return list;
+		const verdict = new Map<T, boolean>();
+		for (let i = 0; i < judged.length; i += 10) {
+			const batch = judged.slice(i, i + 10);
+			const items = batch.map((e, k) => {
+				const r = findQuote(text, e.quote);
+				const from = Math.max(0, (r?.[0] ?? 0) - 500), to = Math.min(text.length, (r?.[1] ?? 0) + 300);
+				return `ITEM ${k + 1}\nAUDITOR'S CLAIM: ${e.problem}\nPASSAGE: ${text.slice(from, to)}\nQUOTED: ${e.quote}\nPROOF: ${e.proof}`;
+			}).join("\n\n");
+			try {
+				const res = obj(await this.ai.json(P.judgeIssuesPrompt(), items, { maxTokens: 2500, temperature: 0, patient: true }));
+				for (const v of objs(res.verdicts)) { const e = batch[Number(v.id) - 1]; if (e) verdict.set(e, v.real === true); }
+			} catch { /* the judge couldn't be reached: keep these */ }
+		}
+		return list.filter((v) => verdict.get(v) !== false);
+	}
+
+	/** Summary, end state and new facts from the final text of a chapter. null when the AI can't be reached (then nothing is filed). */
+	private async recordChapter(root: TFolder, file: TFile, chapter: string, ctx: StoryContext, threadsBefore: string[] = []): Promise<{ summary: string; endState: string; threads: string[]; facts: Record<string, unknown>[] } | null> {
+		try {
+			const res = obj(await this.ai.json(P.chapterRecordPrompt(this.settings.feedbackLanguage),
+				`NAMES ALREADY IN THE BIBLE: ${ctx.names.join(", ") || "(none)"}${threadsBefore.length ? `\n\nOPEN SETUPS BEFORE THIS CHAPTER:\n${threadsBefore.map((t) => `- ${t}`).join("\n")}` : ""}\n\nSTORY BIBLE:\n${ctx.bible}\n\nEARLIER CHAPTERS (summaries):\n${ctx.earlier}\n\nCHAPTER "${file.basename}":\n${chapter}`,
+				{ maxTokens: 3000, temperature: 0.1, patient: true }));
+			const facts = objs(res.facts).filter((f) => str(f.subject) && str(f.fact)).map((f) => ({ subject: str(f.subject), kind: str(f.kind, "world"), fact: str(f.fact) }));
+			void root;
+			return { summary: str(res.summary).trim(), endState: str(res.endState).trim(), threads: strs(res.threads).slice(0, 12), facts: dropConflicting(facts, strs(res.conflicts)).slice(0, 8) };
+		} catch { return null; }
 	}
 
 	isAiWritten(f: TFile): boolean {
@@ -807,6 +1276,10 @@ export default class StoryCompanion extends Plugin {
 	async openTutorial() {
 		const found = this.app.vault.getAbstractFileByPath(TUTORIAL_NAME);
 		const f = found instanceof TFile ? found : await this.app.vault.create(TUTORIAL_NAME, TUTORIAL);
+		const now = found instanceof TFile ? await this.app.vault.read(f) : TUTORIAL;
+		if (now !== TUTORIAL && hash(now) === this.settings.tutorialHash) await this.app.vault.modify(f, TUTORIAL);        // an untouched older tutorial: bring it up to date
+		else if (now !== TUTORIAL) new Notice("The tutorial has been updated since this note was made. To get the new one, delete or rename this note and open the tutorial again.", 10000);
+		if (now === TUTORIAL || hash(now) === this.settings.tutorialHash) { this.settings.tutorialHash = hash(TUTORIAL); this.saveSoon(); }
 		await this.app.workspace.getLeaf(false).openFile(f);
 	}
 
@@ -872,7 +1345,7 @@ export default class StoryCompanion extends Plugin {
 
 	/** Read every written chapter once (summary, people, places, facts), then build the bible from all of it. Chapters are never changed. */
 	private async buildBible(root: TFolder, importMeta: ImportedMeta | null) {
-		if (!this.ai.ready) { new Notice("Add your DeepSeek API key in Settings → Story Companion first."); return; }
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
 		if (this.changing || this.writing) { new Notice("The AI is already busy with another request."); return; }
 		const files = chapterFiles(this.app, root);
 		if (!files.length) { new Notice("There are no chapters in this story yet."); return; }
@@ -920,7 +1393,7 @@ export default class StoryCompanion extends Plugin {
 				}
 			};
 			await worker();     // the first alone: DeepSeek caches the shared start of the request, the others are cheaper
-			await Promise.all([worker(), worker(), worker()]);
+			await Promise.all(Array.from({ length: this.lanes }, worker));
 			if (this.stopChanging) {
 				notice.hide();
 				new Notice(`Stopped after ${done} of ${files.length} chapters. The summaries so far are saved. Run "Build the story bible and chapter summaries" again to continue where it stopped.`, 12000);
@@ -955,7 +1428,7 @@ export default class StoryCompanion extends Plugin {
 	}
 
 	private newStory() {
-		if (!this.ai.ready) { new Notice("Add your DeepSeek API key in Settings → Story Companion first."); return; }
+		if (!this.ai.ready) { new Notice(NO_KEY); return; }
 		const active = this.app.workspace.getActiveFile();
 		const def = active?.parent && !active.parent.isRoot() ? active.parent.path : "";
 		new NewStoryModal(this.app, def, (v) => void (async () => {

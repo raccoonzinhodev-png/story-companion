@@ -1,6 +1,7 @@
-import { App, Modal, Notice, Setting, TFile, TFolder, normalizePath } from "obsidian";
+import { App, FileSystemAdapter, Modal, Notice, Setting, TFile, TFolder, normalizePath } from "obsidian";
 import { Book, BookMeta, parseChapter, wordCount } from "./book";
 import { TRIMS, buildDocx, buildEpub, buildPdf } from "./export";
+import { PRINT_FONTS } from "./fonts";
 import { CoverOptions, PALETTES, TEMPLATES, drawFront, drawWrap, wrapSize } from "./cover";
 import { chapterFiles } from "./story";
 import { checkBook } from "./bookcheck";
@@ -151,24 +152,22 @@ export class ExportModal extends Modal {
 		})()));
 	}
 
-	/** Replace the form with the list of files made, each with a button to open or share it (Obsidian hides EPUB/PDF/DOCX files on phones). */
-	private done(files: { label: string; path: string }[]) {
+	/** Replace the form with a plain message: what was made and where the files are. */
+	private done(r: { summary: string; files: { label: string; path: string }[] }) {
 		const { contentEl: el } = this;
 		el.empty();
-		this.setTitle("Your book is ready");
-		el.createEl("p", { cls: "sc-muted", text: `Saved in the "${this.root.name}/${PUBLISH}" folder. Tap a file to open it, or to share it with another app (e-reader, email, cloud storage).` });
-		for (const f of files) {
-			new Setting(el).setName(f.label).setDesc(f.path.split("/").pop() ?? f.path)
-				.addButton((b) => b.setButtonText("Open / share").setCta().onClick(() => {
-					const a = this.app as unknown as { openWithDefaultApp?: (p: string) => Promise<void> };
-					if (a.openWithDefaultApp) void a.openWithDefaultApp(f.path);
-					else new Notice(`The file is at ${f.path}`);
-				}));
-		}
-		new Setting(el).addButton((b) => b.setButtonText("Close").onClick(() => this.close()));
+		this.setTitle("Export finished");
+		el.createEl("p", { text: r.summary });
+		const folder = normalizePath(`${this.root.path}/${PUBLISH}`);
+		const adapter = this.app.vault.adapter;
+		el.createEl("p", { text: "Your files are in this folder:" });
+		el.createEl("p", { cls: "sc-export-path", text: adapter instanceof FileSystemAdapter ? adapter.getFullPath(folder) : `${this.app.vault.getName()}/${folder}` });
+		const ul = el.createEl("ul");
+		for (const f of r.files) ul.createEl("li", { text: f.path.split("/").pop() ?? f.path });
+		new Setting(el).addButton((b) => b.setButtonText("OK").setCta().onClick(() => this.close()));
 	}
 
-	private async run(v: ExportChoices): Promise<{ label: string; path: string }[]> {
+	private async run(v: ExportChoices): Promise<{ summary: string; files: { label: string; path: string }[] }> {
 		const app = this.app, root = this.root;
 		await saveStoryMeta(app, root, { title: v.title, subtitle: v.subtitle, author: v.author, language: v.language, dedication: v.dedication, copyright: v.copyright, "print-trim": v.trim });
 		let copyright = v.copyright.trim();
@@ -188,20 +187,20 @@ export class ExportModal extends Modal {
 		if (v.docx) { await writeBinary(app, `${base}.docx`, buildDocx(book, TRIMS[v.trim])); made.push("DOCX"); files.push({ label: "DOCX (Word)", path: `${base}.docx` }); }
 		let extra = "";
 		if (v.pdf) {
-			const r = await buildPdf(book, TRIMS[v.trim], { rectoChapters: v.recto });
+			const r = await buildPdf(book, TRIMS[v.trim], { rectoChapters: v.recto, fonts: PRINT_FONTS });
 			await writeBinary(app, `${base} (print ${v.trim}).pdf`, r.bytes);
 			await saveStoryMeta(app, root, { "print-pages": r.pages });
 			made.push(`PDF (${r.pages} pages)`);
 			files.push({ label: `Print-ready PDF (${r.pages} pages)`, path: `${base} (print ${v.trim}).pdf` });
 			if (r.lostChars) extra = ` ${r.lostChars} character(s) can't be shown by the print font and became "?": check the PDF.`;
 		}
-		new Notice(`Exported ${book.chapters.length} chapters (${wordCount(book).toLocaleString()} words): ${made.join(", ")}.${skipped ? ` ${skipped} chapter(s) without text were skipped.` : ""}${extra}`, 12000);
+		const summary = `Exported ${book.chapters.length} chapters (${wordCount(book).toLocaleString()} words): ${made.join(", ")}.${skipped ? ` ${skipped} chapter(s) without text were skipped.` : ""}${extra}`;
 		// Obsidian hides files it can't edit (EPUB, PDF, DOCX) unless this is on: turn it on so they show in the file list
 		try {
 			const vault = app.vault as unknown as { getConfig?: (k: string) => unknown; setConfig?: (k: string, v: unknown) => void };
 			if (vault.getConfig?.("showUnsupportedFiles") === false) vault.setConfig?.("showUnsupportedFiles", true);
-		} catch { /* not available: the Open buttons still work */ }
-		return files;
+		} catch { /* not available: the files are still in the folder */ }
+		return { summary, files };
 	}
 
 	onClose() { this.contentEl.empty(); }

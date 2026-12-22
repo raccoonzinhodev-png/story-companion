@@ -16,6 +16,8 @@ export interface LiveHost {
 	ignore(key: string): void;
 	onIssuesChanged(view: EditorView): void;
 	setBusy(n: number): void;
+	/** How many paragraphs may be checked at the same time. */
+	maxAtOnce(): number;
 }
 
 const TYPE_LABEL: Record<string, string> = {
@@ -152,6 +154,9 @@ class Checker {
 	}
 
 	/** Mark every paragraph for checking (the "check whole note" command). */
+	private waiting: { p: { from: number; text: string }; file: TFile | null }[] = [];
+	private gone = false;
+
 	checkAll() {
 		this.dirty = [{ from: 0, to: this.view.state.doc.length }];
 		void this.run();
@@ -186,19 +191,34 @@ class Checker {
 			if (b.text.trim().length < 20) continue;     // a short line ("Run!") rarely has an error: not worth a request
 			const p = { from: b.from, text: b.text };
 			this.pending.push(p);
+			this.waiting.push({ p, file });
+		}
+		this.next();
+	}
+
+	/** Start waiting paragraphs, a few at a time: a whole chapter sent at once gets refused, or drowns a local AI. */
+	private next() {
+		while (this.waiting.length && this.running < this.host.maxAtOnce()) {
+			const { p, file } = this.waiting.shift()!;
+			if (!this.host.enabledFor(file) || !this.view.state.doc.toString().includes(p.text)) {          // turned off, or rewritten while it waited
+				this.pending = this.pending.filter((x) => x !== p);
+				continue;
+			}
 			this.running++;
-			this.host.setBusy(this.running);
-			this.host.checkParagraph(file, b.text)
+			this.host.setBusy(this.running + this.waiting.length);
+			this.host.checkParagraph(file, p.text)
 				.then((issues) => {
-					// the paragraph may have moved (edits above it); only apply if its text is unchanged
-					const cur = this.view.state.doc.sliceString(p.from, p.from + p.text.length);
-					if (cur === p.text) this.place({ from: p.from, to: p.from + p.text.length, text: p.text }, issues);
+					if (this.gone) return;
+					// the paragraph may have moved (edits above it): find where it is now; if its text changed, drop the result
+					const at = proseBlocks(this.view.state.doc.toString()).filter((x) => x.text === p.text).sort((x, y) => Math.abs(x.from - p.from) - Math.abs(y.from - p.from))[0];
+					if (at) this.place(at, issues);
 				})
 				.catch(() => { /* errors are reported by the host */ })
 				.finally(() => {
 					this.pending = this.pending.filter((x) => x !== p);
 					this.running--;
-					this.host.setBusy(this.running);
+					this.host.setBusy(this.running + this.waiting.length);
+					this.next();
 				});
 		}
 	}
@@ -207,7 +227,7 @@ class Checker {
 		this.view.dispatch({ effects: setIssuesIn.of({ from: b.from, to: b.to, issues: this.toLive(b, issues) }) });
 	}
 
-	destroy() { if (this.timer !== null) window.clearTimeout(this.timer); }
+	destroy() { this.gone = true; this.waiting = []; if (this.timer !== null) window.clearTimeout(this.timer); }
 }
 
 export const checkerPlugin = ViewPlugin.define((view) => new Checker(view, hostRef!));

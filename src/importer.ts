@@ -63,7 +63,7 @@ export class ImportModal extends Modal {
 			this.book = book; this.fileName = name;
 			this.title = book.title; this.author = book.author;
 			this.preview();
-		}, (e: Error) => { console.warn("Story Companion: import failed", e); this.pick(e.message + "\n" + (e.stack ?? "").slice(0, 1200)); });
+		}, (e: Error) => { console.warn("Story Companion: import failed", e); this.pick(e.message); });
 	}
 
 	private preview() {
@@ -118,7 +118,7 @@ export class ImportModal extends Modal {
 		new Setting(el).setName("Create in folder").setDesc("The story gets its own folder inside this one. Empty = vault root.")
 			.addText((t) => t.setValue(this.folder).onChange((x) => (this.folder = x.trim().replace(/^\/+|\/+$/g, ""))));
 		new Setting(el).setName("Build the story bible and summaries with the AI")
-			.setDesc(this.opts.aiReady ? "Characters, places, timeline, a short summary of every chapter and the open questions. Needs your DeepSeek key and takes a few minutes. You can also do this later." : "Add your DeepSeek API key in settings to turn this on. You can build the bible later.")
+			.setDesc(this.opts.aiReady ? "Characters, places, timeline, a short summary of every chapter and the open questions. Takes a few minutes. You can also do this later." : "Set up the AI in settings to turn this on. You can build the bible later.")
 			.addToggle((t) => { t.setValue(this.useAi).setDisabled(!this.opts.aiReady).onChange((x) => { this.useAi = x; refresh(); }); });
 		const s = new Setting(el);
 		s.addButton((b) => { button.push(b); b.setCta().onClick(() => {

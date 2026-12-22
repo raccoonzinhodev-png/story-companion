@@ -24,6 +24,7 @@ const host = {
 	ignore: (k: string) => w.ignored.push(k),
 	onIssuesChanged: () => {},
 	setBusy: () => {},
+	maxAtOnce: () => 3,
 	checkParagraph: async (_f: any, text: string) => {
 		w.calls.push(text);
 		await new Promise((r) => setTimeout(r, 400));          // network delay; the user may keep typing meanwhile

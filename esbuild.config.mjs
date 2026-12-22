@@ -9,6 +9,7 @@ const ctx = await esbuild.context({
   external: ["obsidian", "electron", "@codemirror/autocomplete", "@codemirror/collab", "@codemirror/commands",
     "@codemirror/language", "@codemirror/lint", "@codemirror/search", "@codemirror/state", "@codemirror/view",
     "@lezer/common", "@lezer/highlight", "@lezer/lr", ...builtinModules, ...builtinModules.map((m) => `node:${m}`)],
+  loader: { ".ttf": "binary" },
   format: "cjs",
   target: "es2020",
   logLevel: "info",

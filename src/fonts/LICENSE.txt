@@ -1,0 +1,2 @@
+serif-*.ttf are a subset of Tinos (Copyright 2026 The Tinos Project Authors, https://github.com/googlefonts/tinos),
+renamed "Story Companion Serif". They are licensed under the SIL Open Font License, Version 1.1: https://openfontlicense.org

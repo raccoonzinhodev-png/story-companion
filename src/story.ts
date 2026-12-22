@@ -1,4 +1,6 @@
 import { App, TFile, TFolder, normalizePath } from "obsidian";
+import { READ_LIMITS, ReadSize, fitNotes, fitSummaries, withoutFactsFrom } from "./context";
+import { separateBreaks } from "./book";
 import { arr, cut, obj, objs, planCallout, proseOnly, safeFileName, str as text } from "./text";
 
 // A story is a folder that contains a "Story Bible" folder:
@@ -69,14 +71,19 @@ async function outlinePlan(app: App, root: TFolder, chapter: TFile): Promise<str
 	return lines.slice(start + 1, end).join("\n").trim();
 }
 
+/** How much of the story is sent with a request (a setting: small models can't read a whole bible). */
+let readSize: ReadSize = "full";
+export const setReadSize = (s: ReadSize) => { readSize = READ_LIMITS[s] ? s : "full"; };
+export const readLimits = () => READ_LIMITS[readSize];
+
 export async function storyContext(app: App, root: TFolder, chapter: TFile | null, chapterText = "", withLater = false): Promise<StoryContext> {
 	const read = (f: TFile) => app.vault.cachedRead(f);
 	const ov = app.vault.getAbstractFileByPath(normalizePath(`${root.path}/Story.md`));
 	const overview = ov instanceof TFile ? await read(ov) : "";
-	const parts: string[] = [];
+	const parts: { title: string; text: string }[] = [];
 	for (const f of mdFilesUnder(child(app, root, BIBLE)).sort(byName)) {
 		if (f.basename === "Outline") continue; // the outline repeats the chapter plans
-		parts.push(`### ${f.path.slice(root.path.length + BIBLE.length + 2).replace(/\.md$/, "")}\n${(await read(f)).trim()}`);
+		parts.push({ title: f.path.slice(root.path.length + BIBLE.length + 2).replace(/\.md$/, ""), text: withoutFactsFrom((await read(f)).trim(), chapter && withLater ? chapter.basename : null) });
 	}
 	const earlier: string[] = [];
 	for (const f of chapterFiles(app, root)) {
@@ -84,6 +91,8 @@ export async function storyContext(app: App, root: TFolder, chapter: TFile | nul
 		const sum = text(obj(app.metadataCache.getFileCache(f)?.frontmatter).summary);
 		earlier.push(`${f.basename}: ${sum || "(no summary yet: run \"Finish chapter\" on it)"}`);
 	}
+	const limits = readLimits();
+	const imported = !!chapter && app.metadataCache.getFileCache(chapter)?.frontmatter?.imported === true;       // its outline entry was made from the chapter itself: not a plan
 	let later = "";
 	if (chapter && withLater) {
 		const all = chapterFiles(app, root);
@@ -97,12 +106,12 @@ export async function storyContext(app: App, root: TFolder, chapter: TFile | nul
 		later = next.join("\n\n");
 	}
 	return {
-		overview: cut(overview, 8000),
-		bible: cut(parts.join("\n\n"), 60000),
+		overview: cut(overview, limits.overview),
+		bible: fitNotes(parts, limits.bible),
 		names: bibleNames(app, root),
-		earlier: cut(earlier.join("\n"), 30000),
+		earlier: fitSummaries(earlier, limits.earlier),
 		later,
-		plan: chapterText ? (planCallout(chapterText) || (chapter ? await outlinePlan(app, root, chapter) : "")) : "",
+		plan: chapterText ? (planCallout(chapterText) || (chapter && !imported ? await outlinePlan(app, root, chapter) : "")) : "",
 	};
 }
 
@@ -275,7 +284,7 @@ export interface ImportedMeta { title: string; author: string; language: string;
 export interface ImportedStory { root: TFolder; story: TFile; files: TFile[]; }
 
 const chapterNote = (n: number, title: string, paragraphs: string[]) =>
-	`---\nchapter: ${n}\nstatus: written\nimported: true\n---\n# ${title}\n\n${paragraphs.join("\n\n")}\n`;
+	`---\nchapter: ${n}\nstatus: written\nimported: true\n---\n# ${title}\n\n${paragraphs.flatMap(separateBreaks).join("\n\n")}\n`;
 
 function importedStoryText(meta: ImportedMeta, names: { n: number; name: string; title: string }[], plan: Record<string, unknown> | null): string {
 	const title = meta.title.trim() || "Untitled story";

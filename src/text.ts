@@ -4,7 +4,7 @@ export interface Block { from: number; to: number; text: string; }
 
 /** Parse a model reply as JSON, tolerating code fences and text around the object. */
 export function parseJsonLoose(reply: string): unknown {
-	let t = reply.trim();
+	let t = reply.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();          // some local models think out loud first
 	const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/i);
 	if (fence) t = fence[1].trim();
 	try { return JSON.parse(t) as unknown; } catch { /* fall through */ }

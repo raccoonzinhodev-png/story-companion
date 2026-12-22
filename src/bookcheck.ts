@@ -43,7 +43,7 @@ export interface BookChecks { repeats: Repeat[]; openers: Repeat[]; duplicateTit
 const STOP = new Set("a an the and or but of to in on at for with as by from into over under i me my you your he him his she her it its we us our they them their was were is are be been am do did does had has have not no so if then than that this these those there here when while what which who whom up out off again very just".split(" "));
 
 function words(text: string): string[] {
-	return text.toLowerCase().replace(/[“”"’‘]/g, "'").replace(/[^a-z0-9'à-ÿ\s]+/g, " ").replace(/(^|\s)'+|'+(?=\s|$)/g, " ").split(/\s+/).filter(Boolean);
+	return text.toLowerCase().replace(/[“”"’‘]/g, "'").replace(/[^\p{L}\p{M}\p{N}'\s]+/gu, " ").replace(/(^|\s)'+|'+(?=\s|$)/g, " ").split(/\s+/).filter(Boolean);
 }
 
 function sentences(text: string): string[] {

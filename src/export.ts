@@ -1,23 +1,15 @@
 // EPUB, DOCX and print-ready PDF from the book model. No Obsidian imports: works anywhere (also tested in Node).
 import { zipSync, strToU8, Zippable } from "fflate";
+import * as fontkitModule from "@pdf-lib/fontkit";
 import { PDFDocument, PDFFont, PDFPage, StandardFonts, rgb } from "pdf-lib";
-import { Book, Block, Run, escapeXml as x, typographic } from "./book";
+import { Book, Block, Run, chapterLabels, curlyQuotes, dashes, escapeXml as x, hashId, typographic } from "./book";
 
 const year = () => new Date().getFullYear();
-const ty = (r: Run): Run => ({ ...r, text: typographic(r.text) });
-
-function uuid(): string {
-	const h = "0123456789abcdef";
-	let s = "";
-	for (let i = 0; i < 32; i++) s += h[Math.floor(Math.random() * 16)];
-	return `${s.slice(0, 8)}-${s.slice(8, 12)}-4${s.slice(13, 16)}-a${s.slice(17, 20)}-${s.slice(20)}`;
-}
 
 /** Smart typography on a whole paragraph, so quotes that cross style runs still turn the right way. */
 function typoRuns(runs: Run[]): Run[] {
-	const joined = runs.map((r) => r.text).join("");
-	const fixed = typographic(joined);
-	if (fixed.length !== joined.length) return runs.map(ty);     // dashes/ellipses changed lengths: fall back per run
+	runs = runs.map((r) => ({ ...r, text: dashes(r.text) }));
+	const fixed = curlyQuotes(runs.map((r) => r.text).join(""));
 	const out: Run[] = [];
 	let k = 0;
 	for (const r of runs) { out.push({ ...r, text: fixed.slice(k, k + r.text.length) }); k += r.text.length; }
@@ -74,7 +66,8 @@ function blocksXhtml(blocks: Block[]): string {
 }
 
 export function buildEpub(book: Book, cover?: Uint8Array): Uint8Array {
-	const m = book.meta, lang = m.language || "en", id = uuid();
+	const m = book.meta, lang = m.language || "en", id = hashId(`${m.title}\n${m.author}`);           // the same book keeps its id: an e-reader updates it and keeps your place
+	const labels = chapterLabels(book.chapters.map((c) => c.title), lang);
 	const files: Zippable = {};
 	files["mimetype"] = [strToU8("application/epub+zip"), { level: 0 }];
 	files["META-INF/container.xml"] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
@@ -95,7 +88,7 @@ export function buildEpub(book: Book, cover?: Uint8Array): Uint8Array {
 	add("copyright", "copyright.xhtml", xhtmlPage("Copyright", lang, `<p class="small">${x(m.copyright || `Copyright © ${year()} ${m.author}. All rights reserved.`).replace(/\n/g, "<br/>")}</p>`));
 	if (m.dedication) add("dedication", "dedication.xhtml", xhtmlPage("Dedication", lang, `<p class="dedication">${x(typographic(m.dedication)).replace(/\n/g, "<br/>")}</p>`));
 	book.chapters.forEach((c, n) => add(`ch${n + 1}`, `chapter-${n + 1}.xhtml`,
-		xhtmlPage(c.title, lang, `<p class="chapnum">Chapter ${n + 1}</p>\n<h1>${x(typographic(c.title))}</h1>\n${blocksXhtml(c.blocks)}`), undefined, true, undefined, c.title));
+		xhtmlPage(c.title, lang, `${labels[n] ? `<p class="chapnum">${x(labels[n])}</p>\n` : ""}<h1>${x(typographic(c.title))}</h1>\n${blocksXhtml(c.blocks)}`), undefined, true, undefined, c.title));
 	const toc = items.filter((i) => i.title);
 	add("nav", "nav.xhtml", xhtmlPage("Contents", lang, `<nav epub:type="toc" id="toc"><h1>Contents</h1><ol>${toc.filter((t) => t.id.startsWith("ch")).map((t) => `<li><a href="${t.href}">${x(typographic(t.title!))}</a></li>`).join("")}</ol></nav>`), undefined, false, "nav");
 	files["OEBPS/toc.ncx"] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
@@ -141,9 +134,11 @@ export function buildDocx(book: Book, trim: TrimSize = TRIMS["6x9"]): Uint8Array
 	for (const line of (m.copyright || `Copyright © ${year()} ${m.author}. All rights reserved.`).split("\n")) body.push(para("Small", text(line)));
 	body.push(pageBreak);
 	if (m.dedication) { body.push(para("Dedication", text(typographic(m.dedication)), `<w:spacing w:before="2400"/>`), pageBreak); }
+	const labels = chapterLabels(book.chapters.map((c) => c.title), m.language || "en");
 	book.chapters.forEach((c, n) => {
-		body.push(para("ChapterNumber", text(`Chapter ${n + 1}`), n ? `<w:pageBreakBefore/>` : ""));
-		body.push(para("Heading1", text(typographic(c.title))));
+		const brk = n ? `<w:pageBreakBefore/>` : "";
+		if (labels[n]) body.push(para("ChapterNumber", text(labels[n]), brk));
+		body.push(para("Heading1", text(typographic(c.title)), labels[n] ? "" : `${brk}<w:spacing w:before="2160" w:after="720"/>`));
 		let first = true;
 		for (const b of c.blocks) {
 			if (b.type === "break") { body.push(para("SceneBreak", text("*  *  *"))); first = true; }
@@ -218,14 +213,15 @@ export const TRIMS: Record<string, TrimSize> = {
 const WINANSI_EXTRA = new Set("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ");
 
 /** Replace characters the print font can't show. Returns the text and how many characters had to be replaced. */
-export function printSafe(s: string): { text: string; lost: number } {
+export function printSafe(s: string, known?: Set<number>): { text: string; lost: number } {
 	let lost = 0, out = "";
 	for (const ch of s) {
 		const c = ch.codePointAt(0)!;
-		if ((c >= 0x20 && c <= 0x7e) || (c >= 0xa0 && c <= 0xff) || WINANSI_EXTRA.has(ch)) { out += ch; continue; }
+		const has = (k: number, s1: string) => known ? known.has(k) : (k >= 0x20 && k <= 0x7e) || (k >= 0xa0 && k <= 0xff) || WINANSI_EXTRA.has(s1);
+		if (has(c, ch)) { out += ch; continue; }
 		if (c === 0x2009 || c === 0x202f || c === 0x200a) { out += " "; continue; }
 		const base = ch.normalize("NFD").replace(/[̀-ͯ]/g, "");
-		if (base && [...base].every((b) => { const k = b.codePointAt(0)!; return k >= 0x20 && k <= 0xff; })) { out += base; continue; }
+		if (base && [...base].every((b) => has(b.codePointAt(0)!, b))) { out += base; continue; }
 		out += "?"; lost++;
 	}
 	return { text: out, lost };
@@ -234,18 +230,24 @@ export function printSafe(s: string): { text: string; lost: number } {
 interface Seg { text: string; font: PDFFont; }
 interface Word { segs: Seg[]; width: number; }
 
+/** Font files to put inside the PDF (without them the PDF only names Times, and printers such as Amazon KDP refuse it). */
+export interface PrintFonts { r: Uint8Array; i: Uint8Array; b: Uint8Array; bi: Uint8Array; }
+
 export interface PdfResult { bytes: Uint8Array; pages: number; lostChars: number; }
 
-export async function buildPdf(book: Book, trim: TrimSize = TRIMS["6x9"], opts: { fontSize?: number; rectoChapters?: boolean } = {}): Promise<PdfResult> {
+export async function buildPdf(book: Book, trim: TrimSize = TRIMS["6x9"], opts: { fontSize?: number; rectoChapters?: boolean; fonts?: PrintFonts } = {}): Promise<PdfResult> {
 	const pdf = await PDFDocument.create();
 	pdf.setTitle(book.meta.title); pdf.setAuthor(book.meta.author); pdf.setLanguage(book.meta.language || "en");
 	pdf.setCreator("Story Companion");
+	const own = opts.fonts;
+	if (own) pdf.registerFontkit((fontkitModule as { default?: Parameters<typeof pdf.registerFontkit>[0] }).default ?? fontkitModule);
 	const F = {
-		r: await pdf.embedFont(StandardFonts.TimesRoman),
-		i: await pdf.embedFont(StandardFonts.TimesRomanItalic),
-		b: await pdf.embedFont(StandardFonts.TimesRomanBold),
-		bi: await pdf.embedFont(StandardFonts.TimesRomanBoldItalic),
+		r: await pdf.embedFont(own?.r ?? StandardFonts.TimesRoman),
+		i: await pdf.embedFont(own?.i ?? StandardFonts.TimesRomanItalic),
+		b: await pdf.embedFont(own?.b ?? StandardFonts.TimesRomanBold),
+		bi: await pdf.embedFont(own?.bi ?? StandardFonts.TimesRomanBoldItalic),
 	};
+	const known = own ? new Set(F.r.getCharacterSet()) : undefined;
 	const fontOf = (r: Run) => (r.b && r.i ? F.bi : r.b ? F.b : r.i ? F.i : F.r);
 	// pdf-lib's widthOfTextAtSize applies kerning but drawText doesn't, so measure glyph by glyph (no kerning)
 	const glyphW = new Map<PDFFont, Map<string, number>>();
@@ -264,7 +266,7 @@ export async function buildPdf(book: Book, trim: TrimSize = TRIMS["6x9"], opts: 
 	const size = opts.fontSize ?? 11, lead = size * 1.38, indent = size * 1.6;
 	const textW = W - (trim.inside + trim.outside) * PT;
 	let lost = 0;
-	const safe = (s: string) => { const r = printSafe(s); lost += r.lost; return r.text; };
+	const safe = (s: string) => { const r = printSafe(s, known); lost += r.lost; return r.text; };
 
 	let page!: PDFPage, y = 0, pageNo = 0;
 	const pageNumbers: { page: PDFPage; n: number; show: boolean }[] = [];
@@ -347,11 +349,12 @@ export async function buildPdf(book: Book, trim: TrimSize = TRIMS["6x9"], opts: 
 		}
 	};
 
+	const labels = chapterLabels(book.chapters.map((c) => c.title), m.language || "en");
 	for (const [n, c] of book.chapters.entries()) {
 		newPage(false);
 		if (opts.rectoChapters && pageNo % 2 === 0) newPage(false);        // start each chapter on a right-hand page
 		y = H - H * 0.3;
-		centered(`CHAPTER ${n + 1}`, F.r, size * 0.8, y, rgb(0.3, 0.3, 0.3)); y -= size * 2.4;
+		if (labels[n]) centered(labels[n].toUpperCase(), F.r, size * 0.8, y, rgb(0.3, 0.3, 0.3)); y -= size * 2.4;
 		y = wrapCentered(typographic(c.title), F.r, size * 1.8, y, size * 2.3) - size * 2.2;
 		let first = true;
 		for (const b of c.blocks) {
