@@ -5,7 +5,7 @@ import { PRINT_FONTS } from "./fonts";
 import { CoverOptions, PALETTES, TEMPLATES, drawFront, drawWrap, wrapSize } from "./cover";
 import { chapterFiles } from "./story";
 import { checkBook } from "./bookcheck";
-import { obj, safeFileName, str, strs } from "./text";
+import { obj, safeFileName, str, strs, wordsIn } from "./text";
 
 export const PUBLISH = "Publish";
 
@@ -194,7 +194,7 @@ export class ExportModal extends Modal {
 			files.push({ label: `Print-ready PDF (${r.pages} pages)`, path: `${base} (print ${v.trim}).pdf` });
 			if (r.lostChars) extra = ` ${r.lostChars} character(s) can't be shown by the print font and became "?": check the PDF.`;
 		}
-		const summary = `Exported ${book.chapters.length} chapters (${wordCount(book).toLocaleString()} words): ${made.join(", ")}.${skipped ? ` ${skipped} chapter(s) without text were skipped.` : ""}${extra}`;
+		const summary = `Exported ${book.chapters.length} chapters (${wordCount(book, wordsIn).toLocaleString()} words): ${made.join(", ")}.${skipped ? ` ${skipped} chapter(s) without text were skipped.` : ""}${extra}`;
 		// Obsidian hides files it can't edit (EPUB, PDF, DOCX) unless this is on: turn it on so they show in the file list
 		try {
 			const vault = app.vault as unknown as { getConfig?: (k: string) => unknown; setConfig?: (k: string, v: unknown) => void };

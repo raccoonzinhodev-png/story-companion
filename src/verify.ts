@@ -1,9 +1,9 @@
-// Fact checking for chapters the AI writes: free local checks plus helpers for the verify -> repair loop.
+// Fact checking for chapters: free local checks plus helpers for placing and proving what the AI reports.
 // No imports, so it is tested in Node.
 
 export interface Entry { name: string; text: string; /** "Characters" or "Places" */ kind?: string; }
 
-export interface Violation {
+export interface Violation { minor?: boolean; both?: boolean;
 	quote: string;
 	problem: string;
 	source: string;
@@ -83,6 +83,27 @@ export function bibleAge(text: string): number | null {
 	return a ? Number(a[1]) : null;
 }
 
+/**
+ * How old everybody was at each dated moment of the timeline, worked out from the ages in the bible. An AI that has to do these sums while it
+ * writes mixes up who was how old when. Understands years ("Winter 1995") and distances ("Eleven years before Day 1", "24 years ago").
+ */
+export function ageTable(people: { name: string; text: string }[], timeline: string): string {
+	const labels = [...timeline.matchAll(/^\s*[-*]\s+\*\*([^*\n]+?):?\*\*/gm)].map((m) => m[1]);
+	const day = labels.findIndex((l) => /^\W*day\s+[-\u2212]?\d/i.test(l) || /\bday 1\b\s*\(/i.test(l));
+	const years = (day >= 0 ? labels.slice(0, day + 1) : labels).flatMap((l) => (l.match(/\b(?:1\d|20|21)\d\d\b/g) ?? []).map(Number));
+	const now = years.length ? Math.max(...years) : 0;
+	const moments = new Map<number, string>();          // years before the story -> what the bible calls it
+	for (const l of labels) {
+		const y = /^[^\d]*\b((?:1\d|20|21)\d\d)\b(?!\s*[-\u2013])/.exec(l), ago = new RegExp(`\\b(${NUM_RE})\\s+years?\\s+(?:before|ago|earlier)\\b`, "i").exec(l);
+		const back = y && now ? now - Number(y[1]) : ago ? toNumber(ago[1]) : NaN;
+		if (back > 0 && !moments.has(back)) moments.set(back, y ? y[1] : `${ago![1].toLowerCase()} years before the story`);
+	}
+	const ages = people.map((p) => ({ name: p.name, age: Number(/^age:\s*["']?(\d{1,3})["']?\s*$/im.exec(/^---\n([\s\S]*?)\n---/.exec(p.text.replace(/\r/g, ""))?.[1] ?? "")?.[1] ?? NaN) })).filter((p) => p.age > 0);
+	if (!moments.size || !ages.length) return "";
+	const rows = [...moments].sort((a, b) => b[0] - a[0]).slice(0, 12).map(([back, label]) => `- ${label}: ${ages.map((p) => `${p.name} ${p.age - back > 0 ? p.age - back : "not born yet"}`).join(", ")}`);
+	return `${rows.join("\n")}\n- now${now ? ` (${now})` : ""}: ${ages.map((p) => `${p.name} ${p.age}`).join(", ")}`;
+}
+
 /** Sentence containing index i (for the quote of a violation). */
 function sentenceAt(text: string, i: number): string {
 	let s = i, e = i;
@@ -143,20 +164,22 @@ export function mentioned(entries: Entry[], text: string): Entry[] {
 export interface Edit { quote: string; replacement: string; }
 
 /** Apply quote -> replacement edits to a chapter. Quotes that can't be found or overlap another edit are skipped. */
-export function applyEdits(text: string, edits: Edit[], find: (text: string, quote: string) => [number, number] | null): { text: string; applied: number; skipped: number } {
+export function applyEdits(text: string, edits: Edit[], find: (text: string, quote: string) => [number, number] | null): { text: string; applied: number; skipped: number; done: Edit[] } {
 	const ranges: { from: number; to: number; rep: string }[] = [];
+	const done: Edit[] = [];
 	let skipped = 0;
 	for (const e of edits) {
 		if (!e.quote.trim() || e.quote === e.replacement) { skipped++; continue; }
 		const r = find(text, e.quote);
 		if (!r || ranges.some((x) => r[0] < x.to && r[1] > x.from)) { skipped++; continue; }
 		ranges.push({ from: r[0], to: r[1], rep: e.replacement });
+		done.push(e);
 	}
 	ranges.sort((a, b) => b.from - a.from);
 	let out = text;
 	for (const r of ranges) out = out.slice(0, r.from) + r.rep + out.slice(r.to);
 	// a deleted paragraph must not leave a hole of blank lines
-	return { text: out.replace(/\n{3,}/g, "\n\n").trim(), applied: ranges.length, skipped };
+	return { text: out.replace(/\n{3,}/g, "\n\n").trim(), applied: ranges.length, skipped, done };
 }
 
 function distance(a: string, b: string): number {
@@ -192,21 +215,6 @@ export function nameHints(prose: string, entries: Entry[]): Violation[] {
 		out.push({ quote: sentenceAt(prose, m.index ?? 0), problem: `"${w}" looks like a misspelling of the established name "${near[0].toUpperCase()}${near.slice(1)}" (or an unlisted character with a very similar name).`, source: "Story Bible names", certainty: "hint" });
 	}
 	return out;
-}
-
-/** The paragraphs of `prose` that mention an entry (by full or first name), each with the paragraph after it (for "she" / "he" / "they"). */
-export function passagesMentioning(prose: string, entry: Entry, max = 7000): { text: string; count: number } {
-	const re = nameMatcher(entry.name);
-	const paras = prose.split(/\n{2,}/);
-	const keep = new Set<number>();
-	let count = 0;
-	paras.forEach((p, i) => {
-		const hits = (p.match(re) ?? []).length;
-		if (hits) { count += hits; keep.add(i); if (i + 1 < paras.length) keep.add(i + 1); }
-	});
-	let out = "";
-	for (const i of [...keep].sort((a, b) => a - b)) { if (out.length + paras[i].length > max) break; out += paras[i] + "\n\n"; }
-	return { text: out.trim(), count };
 }
 
 // ---------- evidence from the actual earlier text ----------
@@ -261,18 +269,6 @@ export function relatedEvidence(corpus: Corpus, newText: string, maxItems = 40, 
 	return out.trim();
 }
 
-/** Split a chapter into parts of about `words` words (whole paragraphs), for the focused audit passes. */
-export function partsOf(prose: string, words = 750): string[] {
-	const parts: string[] = [];
-	let cur: string[] = [], n = 0;
-	for (const p of prose.split(/\n{2,}/)) {
-		cur.push(p); n += p.split(/\s+/).length;
-		if (n >= words) { parts.push(cur.join("\n\n")); cur = []; n = 0; }
-	}
-	if (cur.length) { if (parts.length && n < words / 3) parts[parts.length - 1] += "\n\n" + cur.join("\n\n"); else parts.push(cur.join("\n\n")); }
-	return parts;
-}
-
 /** Lower case, straight quotes, no Markdown marks, single spaces: so a quote can be matched against the text it was copied from. */
 export function normalizeForProof(s: string): string {
 	return s.toLowerCase().replace(/[\u2018\u2019\u201a\u201b]/g, "'").replace(/[\u201c\u201d\u201e]/g, '"').replace(/[\u2013\u2014]/g, "-")
@@ -298,31 +294,6 @@ export function proofHolds(proof: string, material: string): boolean {
 	if (whole.length >= 12 && m.includes(whole)) return true;
 	const pieces = proofPieces(proof);
 	return pieces.length > 0 && pieces.every((x) => m.includes(x));
-}
-
-/**
- * Edits that would undo an earlier repair (the same text put back) mean the established sources disagree with each other:
- * rewriting again and again would only flip the author's text. Returns the edits that are safe to apply.
- */
-export function withoutFlipFlops(edits: Edit[], replacedBefore: string[]): { keep: Edit[]; contested: number } {
-	const keep: Edit[] = [];
-	for (const e of edits) {
-		const r = normalizeForProof(e.replacement);
-		const flips = r.length >= 8 && replacedBefore.some((d) => d.length >= 8 && (d.includes(r) || r.includes(d)));
-		if (!flips) keep.push(e);
-	}
-	return { keep, contested: edits.length - keep.length };
-}
-
-/**
- * Issues about text that a repair itself wrote in an earlier round. The auditor disagreeing with our own fix means the sources
- * contradict each other: it must go to the author, not into another round of rewriting.
- */
-export function touchesInserted<T extends { quote: string }>(issues: T[], inserted: string[]): T[] {
-	return issues.filter((v) => {
-		const q = normalizeForProof(v.quote);
-		return q.length >= 8 && inserted.some((i) => i.length >= 8 && (i.includes(q) || q.includes(i)));
-	});
 }
 
 // ---------- contradictions inside the story's own notes ----------

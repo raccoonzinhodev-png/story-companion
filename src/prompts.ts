@@ -1,6 +1,6 @@
 // All prompts in one place. Every prompt asks for JSON (DeepSeek's JSON mode requires the word "JSON").
 // The core rule everywhere: the author writes. The AI suggests, explains, and never takes over the story.
-// The one exception is writeChapterPrompt: the author asks for it, and it only fills chapters that are still empty.
+// The one exception, chapters the author asks for, has its own prompts in writerprompts.ts.
 
 const AUTHOR_RULES = `You are helping an author with THEIR OWN book. The author writes; you only suggest.
 - Keep the author's voice, word choices, tense, point of view and language. Never "upgrade" plain writing into purple prose.
@@ -57,20 +57,6 @@ Review this chapter like a supportive, honest editor. Write all notes in ${feedb
 Return JSON: {"summary":"...","strengths":["..."],"notes":[{"area":"...","note":"..."}],"passages":[{"quote":"...","problem":"...","suggestion":"..."}]}`;
 }
 
-export function continuityPrompt(feedbackLang: string): string {
-	return `You are a continuity editor for a novel. Compare the CHAPTER with everything already established: the story bible, the story overview and the summaries of earlier chapters.
-Find real contradictions only, for example: a character's appearance, age, name or relationships changing; timeline errors (days, seasons, ages, order of events); a character knowing something they couldn't know yet; someone being in two places; objects appearing or disappearing; broken world rules; a dead or absent character acting.
-Do NOT report style issues, and do NOT report new facts that simply add to the bible without contradicting it.
-For each issue:
-- "quote": copied EXACTLY from the chapter (the shortest sentence or phrase that shows the problem).
-- "problem": in ${feedbackLang}, what contradicts what.
-- "source": where the established fact comes from (e.g. "Story Bible: Mara", "Chapter 3 summary").
-- "suggestion": a replacement for exactly the quoted text that fixes it, in the chapter's language; or "" if the author must decide which version is right.
-If there are no contradictions, return an empty list.
-
-Return JSON: {"issues":[{"quote":"...","problem":"...","source":"...","suggestion":"..."}]}`;
-}
-
 export function finishChapterPrompt(feedbackLang: string): string {
 	return `A chapter of a novel is finished. Help keep the story bible up to date.
 - "summary": in the chapter's own language, a factual summary of the chapter in 3 to 6 sentences: events, who was there, what changed, what characters learned. This is used later to check continuity, so include concrete details (times, places, injuries, objects, decisions).
@@ -85,31 +71,6 @@ Up to 15 facts, most important first. Skip trivial details.
 First write "conflicts", then "facts" WITHOUT anything that is in "conflicts".
 
 Return JSON: {"summary":"...","conflicts":["..."],"facts":[{"subject":"...","kind":"character|place|world|timeline","fact":"...","isNew":false}]}`;
-}
-
-export function planStoryPrompt(feedbackLang: string): string {
-	return `You are a story development editor. The author tells you their story in their own words. Turn it into a working story bible and a chapter plan that the AUTHOR will write.
-- Everything the author said is canon: keep it, don't change it.
-- Fill the gaps the story needs (secondary characters, places, the order of events, how the middle works), but keep your additions simple and in the spirit of the author's idea. The author will change them.
-- Write the bible and plan in the same language the author used. Write "questions" and "ideas" in ${feedbackLang}.
-- The chapter plan says what happens; it does NOT contain prose. Each chapter has a clear purpose and moves the story or a character forward. Spread the main events so the middle doesn't sag, and put the climax near the end.
-- Every chapter must move the story forward with something new. Don't plan chapters that retell or "revisit" earlier events, and keep any epilogue to one or two short chapters at most. Give every chapter a DIFFERENT title: never reuse a title.
-- Use the requested number of chapters if given; otherwise choose what the story needs (usually 12 to 30 for a novel, fewer for a novella).
-
-Fields:
-- "title": the author's title, or a working title.
-- "logline": one sentence.
-- "genre", "audience", "tone", "pov" (point of view and tense that fits the idea, as a suggestion), "themes" (list).
-- "premise": 1 or 2 paragraphs: the story in short, beginning to end.
-- "characters": each with "name", "role" (protagonist, antagonist, supporting...), "age", "appearance", "personality", "wants" (a concrete goal), "fears", "arc" (how they change), "relationships" (list of short strings), "voice" (how they speak).
-- "places": each with "name" and "description".
-- "world": list of rules or facts about the world and setting that must stay consistent.
-- "timeline": the main events in order, each with "when" and "event".
-- "chapters": each with "number", "title", "summary" (2 to 4 sentences), "events" (list of the key beats), "pov" (whose point of view), "purpose" (why the chapter matters).
-- "questions": 3 to 6 open questions the author should decide.
-- "ideas": 3 to 5 optional ideas that could make the story stronger (twists, motifs, subplots), clearly as suggestions.
-
-Return JSON with exactly these fields.`;
 }
 
 export function brainstormPrompt(feedbackLang: string): string {
@@ -166,7 +127,8 @@ For each issue:
 - "proof" (for "bible", "plan" and "misplaced"): copied EXACTLY from the material you were given (the bible, the overview, a summary, the plan lines, or the "EARLIER TEXT" lines, which are the real wording of earlier chapters and count as canon): the sentence that shows what is established. If you cannot copy such a sentence, it is not an error: leave the issue out.
 Never invent problems: if the chapter is fine, return an empty list.
 
-Return JSON: {"issues":[{"type":"bible|plan|misplaced|writing","quote":"...","problem":"...","proof":"...","suggestion":"...","delete":false}]}`;
+First write "suspects": one short line for each thing that looks wrong ("passage | what it clashes with | real or not"). At most 15 lines, each a different thing, and nothing that is simply fine. Only the real ones go in "issues".
+Return JSON: {"suspects":["..."],"issues":[{"type":"bible|plan|misplaced|writing","quote":"...","problem":"...","proof":"...","suggestion":"...","delete":false}]}`;
 }
 
 /** Fix one passage the review flagged so that it agrees with the bible and the other chapters. */
@@ -214,44 +176,16 @@ export function editNotePrompt(feedbackLang: string): string {
 - Reply with exact replacements. "quote" is copied EXACTLY, character for character, from the NOTE: usually one paragraph or sentence, as short as possible but long enough to be unique. "replacement" is the complete new text for exactly that quote (same Markdown). Use "" to delete. To add text, quote a nearby sentence and repeat it in "replacement" with the addition. To remove a whole scene or several paragraphs, give one edit per paragraph (each quote one whole paragraph, "replacement" ""), so that every paragraph of the scene is covered; never skip paragraphs in the middle of it. Do the whole job: when the instruction is about a scene, an event or a character, it covers EVERY paragraph that tells it, so list an edit for each of them. Stopping after the first change is wrong.
 - Quotes must not overlap each other.
 - "reason": one short sentence in ${feedbackLang} saying what changed and why.
-- If this note needs no change, return an empty list. Don't invent changes.
+- "renames": when the author asks to rename somebody or something, list every form that has to change, longest first: {"from":"Anna Reed","to":"Clara Reed"}, {"from":"Anna","to":"Clara"}. The software replaces every whole-word mention in the note, so give NO edits for mentions of the name, only for what a plain replacement can't settle (a nickname, a pun, a changed pronoun). Otherwise leave the list empty: never use it for ordinary words.
+- If this note needs no change, return empty lists. Don't invent changes.
 
-Return JSON: {"edits":[{"quote":"...","replacement":"...","reason":"..."}]}`;
+Return JSON: {"renames":[{"from":"...","to":"..."}],"edits":[{"quote":"...","replacement":"...","reason":"..."}]}`;
 }
 
 export function suggestAnswersPrompt(feedbackLang: string): string {
 	return `You are a story editor. The author has an open question about their story. Using the story overview, bible and chapter summaries, give 3 distinct, concrete answers the author could choose from, each one short (one or two sentences), consistent with everything established, in ${feedbackLang} unless the story notes are in another language (then use that language). They are options for the author to pick or rewrite.
 
 Return JSON: {"options":["...","...","..."]}`;
-}
-
-/** Draft a whole chapter from the plan. Only used when the author asks for it, and only for empty chapters. */
-export function writeChapterPrompt(words: number): string {
-	return `You are a skilled novelist drafting ONE chapter of a book for its author, from the author's story bible and chapter plan.
-- Follow THIS CHAPTER'S PLAN: every planned event happens, in a sensible order, and the chapter ENDS where its plan ends. If LATER CHAPTERS are listed, their events belong to them: do not write any scene, reveal or outcome that appears in a later chapter's plan, not even briefly or as a preview, and don't resolve what they resolve.
-- Stay consistent with the story bible and the earlier chapters: names, ages, appearances, relationships, places, world rules, what each character knows, and the timeline.
-- Continue naturally from where the previous chapter ended.
-- Use the point of view and tense the story uses. If a sample of the author's own writing is given, match its voice, sentence length, vocabulary and tone closely.
-- Write in the same language as the story notes and earlier chapters.
-- Show, don't tell: scenes with action, dialogue and sensory detail. Give each character the voice described in the bible. Vary sentence length. Avoid clichés, purple prose and stock phrases.
-- About ${words} words. Separate paragraphs with a blank line. Use the dialogue punctuation normal for the language. Scene breaks: a line with only "* * *".
-- No chapter title or number (the note already has one). The reply must contain ONLY the story's prose: never notes to the author, instructions, brackets, "e.g." examples or comments about the writing.
-- Don't fall into patterns. Vary sentence openings and rhythm. Don't restate a scene's emotional point in a closing reflection after it has already landed. Don't start many sentences with the same words (for example "I remembered", "I thought about"), and don't reuse a signature line from an earlier chapter: if a list of OVERUSED PHRASES is given, avoid every one of them.
-- Don't retell events the reader has already seen: move the story forward.
-- Details in "THE REAL WORDING OF EARLIER CHAPTERS" (an object, a room, a habit, what someone wore or said) are canon too: when you mention the same thing again, keep to that wording's facts.
-- Plain prose: avoid stock words and phrases AI overuses (delve, tapestry, testament, palpable, "little did she know", "couldn't help but", a breath she didn't know she was holding). Use "not X but Y" at most once, "the way …" comparisons at most twice, sentences saying what someone did NOT do at most three times, and no run of three short fragment sentences in a row more than twice. Don't explain what a scene already showed. End the chapter on something specific to it, not the same image or line as earlier chapters.
-- OPEN SETUPS (if listed) are promises already made to the reader (a mystery, a secret, a planted object, a threat). Don't forget them, don't solve one unless this chapter's plan does, and never resolve one twice or contradict how it was set up.
-- CANON IS LAW. A "CANON CHECKLIST" at the end of the request lists what the bible says about the characters and places of this chapter. Every concrete detail you state about an established character or place (name and spelling, age, appearance, relationships, job, abilities, injuries, possessions, where they live, what they know) must match the checklist, the bible or the earlier summaries. If a detail isn't established, don't state it: keep it vague, or leave it out. Invent specifics only for NEW minor characters and places, never for established ones. No dates, ages or counts unless they are in the canon or follow from it (check the arithmetic).
-- Respect time and knowledge: a character only knows what they have seen, been told or could have worked out by now. Dead, absent, injured or imprisoned characters stay that way. Objects that were lost, given away or destroyed stay gone. Continue the weather, time of day, season and place from the end of the previous chapter.
-
-Also write "summary": 3 to 5 sentences, in the same language, of what happens in the chapter and what changes, so later chapters stay consistent.
-Also write "endState": 2 to 4 sentences, in the same language, saying exactly where the chapter leaves things: where each important character is, the time of day and date or season, who knows what, injuries, and what they carry. The next chapter starts from it.
-Also write "threads": the OPEN SETUPS after this chapter, as a list of short lines in the same language (at most 12): start from the OPEN SETUPS you were given, remove the ones this chapter resolves, add the new ones it raises.
-And "facts": up to 8 NEW concrete facts this chapter establishes that the story bible doesn't have yet and later chapters must respect (a character's injury, a new place, a date, an object, a secret learned, a decision). Each has "subject" (the exact name of the character or place as in the bible, or the new name), "kind" ("character", "place", "world" or "timeline") and "fact" (one short sentence). Never list something that contradicts the bible.
-
-"chapter" is the FULL TEXT of the chapter: all of its scenes written out as prose, about ${words} words. It is never the chapter's title, a summary or an outline, and a reply whose "chapter" is short is wrong.
-
-Return JSON: {"chapter":"<the complete prose of the chapter>","summary":"...","endState":"...","threads":["..."],"facts":[{"subject":"...","kind":"character","fact":"..."}]}`;
 }
 
 // ---------- importing a finished or half-finished manuscript ----------
@@ -292,72 +226,6 @@ Fields:
 Return JSON with exactly these fields.`;
 }
 
-// ---------- fact-checking the chapters the AI writes ----------
-
-/** A strict, claim-by-claim check of a freshly written chapter against everything established. */
-export function verifyChapterPrompt(feedbackLang: string): string {
-	return `You are a meticulous continuity auditor for a novel. You get everything the story has established (overview, bible, summaries of earlier chapters, the end of the previous chapter, this chapter's plan, the plans of later chapters, and the bible entries of everyone in this chapter) and ONE freshly written chapter. Your job is to find every factual error in the chapter before a reader does. Be systematic, not impressionistic.
-
-Work through the chapter paragraph by paragraph. For EVERY claim it makes about an established character, place, object, relationship, rule or date, compare it with the established facts. Check at least:
-1. Names and spelling of every character and place; no established person renamed, merged with another or given a wrong relationship (sister/cousin, boss/teacher...).
-2. Age, appearance (eyes, hair, height, scars, clothes that were established), job, abilities, speech style.
-3. Time: season, day and night, how long things took, ages and dates (do the arithmetic), order of events against the timeline. Never work out days of the week or calendar dates across years: report a date or weekday only when the notes state both sides explicitly.
-4. Place: where each character is and how they got there; where the previous chapter left them; no one in two places.
-5. Knowledge: nobody knows something they haven't learned yet (a secret, a name, an event of a later chapter).
-6. State: dead, missing, wounded, imprisoned or absent characters; objects lost, broken, given away or not yet obtained.
-7. Plan: every event of THIS chapter's plan happens (otherwise "missing"), nothing that belongs to a LATER chapter's plan happens here (otherwise "leak"), and the chapter starts where the previous one ended.
-8. The chapter doesn't contradict ITSELF (a detail stated one way and later another).
-9. Leftover notes to the author, placeholders or brackets in the text.
-New details about NEW characters or places, and new facts that simply add to what is established without contradicting it, are fine: don't report them.
-
-Return "checked": the claims you compared, as a list of at most 40, most important first, each {"who":"<character, place or object>","claim":"<what the chapter says>","canon":"<what is established, with its source, or 'nothing established'>","ok":true|false}. Then return "issues": ONLY the claims with ok=false, as {"type":"fact|time|place|knowledge|state|plan|leak|self|note","quote":"<copied EXACTLY from the chapter: the shortest sentence or phrase that shows the error>","problem":"<in ${feedbackLang}: what the chapter says and what is established>","source":"<where the established fact comes from>","proof":"<PROOF, copied EXACTLY from the established material above (bible, summaries, EARLIER TEXT, previous chapter, plan) or from this chapter itself: the sentence or phrase that shows what is established. For a plan event that is missing or a later-chapter event that leaked, copy the line of the plan. If you cannot copy such a line, it is not an error: leave the issue out>","fix":"<replacement for exactly the quoted text that makes it correct, in the chapter's language and voice, same length and meaning where possible; for a missing plan event, a sentence or short paragraph to add after the quote; or empty if the quoted text should simply be deleted>"}.
-Never invent an error. When the established facts really don't cover a detail, it's fine. When you are unsure whether something contradicts the facts, quote it and say so in "problem" only if the contradiction is plausible from the text.
-
-Return JSON: {"checked":[{"who":"...","claim":"...","canon":"...","ok":true}],"issues":[{"type":"fact","quote":"...","problem":"...","source":"...","fix":"..."}]}`;
-}
-
-/** Repair the errors the audit found, with the smallest possible edits. */
-export function repairChapterPrompt(feedbackLang: string): string {
-	return `${AUTHOR_RULES}
-
-An auditor found factual errors in a chapter. Fix each one with the SMALLEST edit that makes the chapter agree with the established facts (the story bible, earlier chapters and the chapter plans given). Keep the voice, tense, point of view, language and rhythm; keep everything that is correct exactly as it is. Don't add plot, and don't fix one error by creating another (check the surrounding sentences: if a colour, age, name, place or time appears again nearby or later in the chapter, fix those too, one edit each).
-- An edit is {"quote","replacement","reason"}. "quote" is copied EXACTLY from the chapter: a sentence, or just the few words affected, but long enough to be unique. "replacement" is the complete new text for exactly that quote ("" to delete a sentence or paragraph that shouldn't be there, for example a scene from a later chapter, one paragraph per edit).
-- For a missing plan event, quote the last sentence of the right spot and give it again in "replacement" followed by the new sentences.
-- Quotes must not overlap.
-- "reason": one short sentence in ${feedbackLang}.
-
-Return JSON: {"edits":[{"quote":"...","replacement":"...","reason":"..."}]}`;
-}
-
-/** A narrow audit of ONE character or place: every statement the chapter makes about them, against everything established about them. */
-export function verifyEntityPrompt(feedbackLang: string): string {
-	return `You are a continuity auditor. You get ONE established character or place with everything the story has established about them (their bible entry, and the lines of the earlier-chapter summaries that mention them), and every passage of a new chapter that mentions them (each with the paragraph after it).
-Read each passage sentence by sentence. For every statement about this character or place, including those that refer to them only as he, she, they, her, his, "the old man", "the house" and so on, check it against what is established: name and relationships, age, appearance, voice, job, abilities, history, where they were last and how they got here, injuries, possessions, what they know and when they learned it, whether they are alive and free to act.
-Report ONLY real contradictions (or a clear impossibility given what is established). New details that don't contradict anything are fine. Never invent a problem.
-For each: "type" (fact|time|place|knowledge|state|self), "quote" (copied EXACTLY from the passages: the shortest sentence or phrase that shows it), "problem" (in ${feedbackLang}: what the chapter says and what is established), "source" (where the established fact comes from), "proof" (copied EXACTLY from the established material given to you, or from the passages themselves: the sentence that shows what is established. If you cannot copy such a sentence, it is not an error: leave it out), "fix" (a replacement for exactly the quoted text that makes it correct, in the chapter's language and voice; empty if the quoted text should simply be deleted).
-
-Return JSON: {"issues":[{"type":"fact","quote":"...","problem":"...","source":"...","proof":"...","fix":"..."}]}`;
-}
-
-/** The record of a finished chapter, read from its FINAL text (after the fact-check repairs), so the bible never receives a fact the repairs removed. */
-export function chapterRecordPrompt(feedbackLang: string): string {
-	return `A chapter of a novel is final. Record what it says, for the story bible and for the next chapter. Report only what the chapter actually says; never invent, improve or correct anything.
-- "summary": in the chapter's language, 3 to 5 sentences: events, who was there, what changed, what characters learned or decided, with concrete details (times, places, injuries, objects).
-- "endState": 2 to 4 sentences, same language: exactly where the chapter leaves things: where each important character is, the time of day and date or season, who knows what, injuries, what they carry. The next chapter starts from it.
-- "threads": the OPEN SETUPS after this chapter (unanswered questions, promises, secrets, planted objects, threats), at most 12 short lines in the same language: start from the OPEN SETUPS BEFORE THIS CHAPTER if given, remove those this chapter resolves, add the new ones it raises.
-- "facts": up to 8 NEW concrete facts this chapter establishes that the bible doesn't have yet and later chapters must respect (an injury, a new place, a date, an object, a secret learned, a decision). Each has "subject" (the exact name as in the bible's list of names, or the new name), "kind" ("character", "place", "world" or "timeline") and "fact" (one short sentence, same language).
-- "conflicts": things the chapter says that CONTRADICT the bible or the earlier summaries, each one sentence in ${feedbackLang}. Never put a contradicting statement in "facts".
-
-Return JSON: {"summary":"...","endState":"...","threads":["..."],"conflicts":["..."],"facts":[{"subject":"...","kind":"character","fact":"..."}]}`;
-}
-
-/** The whole-chapter audit, narrowed to one part of the chapter so every sentence of it gets full attention. */
-export function verifyPartPrompt(feedbackLang: string): string {
-	return `${verifyChapterPrompt(feedbackLang)}
-
-THIS IS A FOCUSED PASS. The full chapter is given only as context. Audit ONLY the "FOCUS PART": go through it sentence by sentence and compare every claim in it with the established facts and with the "EARLIER TEXT" lines given (the real earlier wording: a detail there is canon even if no summary mentions it). Report only issues whose "quote" lies inside the FOCUS PART. Skip check 7 (plan events, later-chapter leaks, hand-off): another pass covers it.`;
-}
-
 /** Find places where the story's own notes contradict each other (before anything is written on top of them). */
 export function notesConflictsPrompt(feedbackLang: string): string {
 	return `You are auditing an author's story notes (overview, story bible and the summaries of the written chapters) for statements that CONTRADICT EACH OTHER: two things that cannot both be true. Writing new chapters on top of a contradiction produces wrong chapters, so every real one matters.
@@ -375,19 +243,10 @@ Answer "real": true ONLY when ALL of these hold:
 1. The passage really says what the claim says it says (read the passage itself, not the claim).
 2. The proof really states the established fact the claim relies on, and it is about the SAME person, place, object or event as the passage.
 3. The two cannot both be true in the story. Consider: time passing or a change the story shows; a character who lies, is mistaken or doesn't know; a memory, dream, rumour, threat or figure of speech; a different person or place with a similar name; a detail the proof merely doesn't mention (absent is not contradicted).
+An explanation only counts when the passage or the proof itself gives it. One you have to make up ("she may have had both jobs", "perhaps another watch") doesn't: then the error is real.
 4. The claim does not itself conclude that the passage is fine, correct or consistent.
 When in doubt, answer false: a wrongly rejected error costs little, a wrongly accepted one makes the author change correct text.
 Return JSON: {"verdicts":[{"id":1,"real":true,"reason":"one short sentence"}]} with one verdict per numbered item.`;
-}
-
-/** A light-touch edit pass that removes AI-prose habits found by the local style check, without touching any fact. */
-export function polishChapterPrompt(): string {
-	return `${AUTHOR_RULES}
-
-A chapter was checked for habits that make AI prose read as AI. Fix ONLY the listed problems with the smallest edits: rewrite or cut the quoted sentence so it says the same thing plainly. NEVER change a fact (name, age, colour, place, time, who knows what, what happens), the voice, tense, point of view or language, and never add events. If a listed problem can't be fixed without changing a fact, skip it.
-- An edit is {"quote","replacement"}. "quote" is copied EXACTLY from the chapter (one sentence, or a few words, unique). "replacement" is the complete new text for exactly that quote ("" to delete). Quotes must not overlap.
-
-Return JSON: {"edits":[{"quote":"...","replacement":"..."}]}`;
 }
 
 /** Where two neighbouring chapters meet: the same event told twice, or a character, time or state that jumps at the break. */

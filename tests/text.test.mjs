@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dropConflicting, findQuote, proseBlocks, placeIssues, parseJsonLoose, planCallout, proseOnly, safeFileName } from "../src/text.ts";
+import { dropConflicting, findQuote, fitQuote, proseBlocks, placeIssues, parseJsonLoose, planCallout, proseOnly, safeFileName, editsOf, wordsIn } from "../src/text.ts";
 
 test("findQuote: exact, nearest to hint", () => {
   const t = "the cat sat. the cat ran.";
@@ -97,12 +97,23 @@ test("reply readers never throw on odd JSON", async () => {
   assert.deepEqual(objs([{ a: 1 }, "b", null, [1]]), [{ a: 1 }]);
 });
 
-import { chapterFromReply } from "../src/text.ts";
-test("chapterFromReply: string, list of paragraphs, other key, too short", () => {
-  const p = "The rain had not stopped for three days. ".repeat(6);
-  assert.equal(chapterFromReply({ chapter: p }), p.trim());
-  assert.equal(chapterFromReply({ chapter: [p, p] }), `${p.trim()}\n\n${p.trim()}`);
-  assert.equal(chapterFromReply({ chapter: { paragraphs: [p] } }), p.trim());
-  assert.equal(chapterFromReply({ text: p }), p.trim());
-  assert.equal(chapterFromReply({ chapter: "short", summary: p }), "");
+test("fitQuote: a closing mark the AI added to half a speech comes off both sides of the edit", () => {
+  const t = "'It was late. He would go in the morning. Then he left.' She nodded.";
+  assert.deepEqual(fitQuote(t, "'It was late. He would go in the morning.'", "'It was late. He would go at dawn.'"), { quote: "'It was late. He would go in the morning.", replacement: "'It was late. He would go at dawn." });
+  assert.deepEqual(fitQuote(t, "'He would go in the morning.'", "He would go at dawn."), { quote: "He would go in the morning.", replacement: "He would go at dawn." });
+  assert.deepEqual(fitQuote(t, "She nodded.", "She shook her head."), { quote: "She nodded.", replacement: "She shook her head." });
+  assert.equal(fitQuote(t, "'Not in here.'", "x").quote, "'Not in here.'");
+});
+
+test("wordsIn counts languages without spaces between words too", () => {
+  assert.equal(wordsIn("The rain had stopped - at last."), 7);
+  assert.equal(wordsIn("L'uomo non c'era più."), 4);
+  assert.equal(wordsIn(""), 0);
+  const zh = wordsIn("他把灯放在桌子上，看着门。".repeat(100));
+  assert.ok(zh > 500 && zh < 900, String(zh));
+  assert.ok(wordsIn("ฝนหยุดแล้วเขาวางตะเกียงไว้บนโต๊ะ") >= 4);
+});
+
+test("editsOf drops an edit that lost its new wording, keeps a cut", () => {
+  assert.deepEqual(editsOf([{ quote: "a" }, { quote: "b", replacement: "" }, { quote: "c", replacement: null }, { quote: "d", replacement: "x" }]).map((e) => e.quote), ["b", "d"]);
 });

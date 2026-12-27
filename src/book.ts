@@ -89,9 +89,9 @@ export function parseChapter(doc: string, fileName: string): Chapter {
 	return { title, blocks };
 }
 
-export function wordCount(book: Book): number {
+export function wordCount(book: Book, count = (s: string) => s.split(/\s+/).filter(Boolean).length): number {
 	let n = 0;
-	for (const c of book.chapters) for (const b of c.blocks) if (b.type === "p") n += b.runs.map((r) => r.text).join("").split(/\s+/).filter(Boolean).length;
+	for (const c of book.chapters) for (const b of c.blocks) if (b.type === "p") n += count(b.runs.map((r) => r.text).join(""));
 	return n;
 }
 

@@ -32,7 +32,7 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
 	apiKey: "",
 	baseUrl: "https://api.deepseek.com",
-	model: "deepseek-v4-flash",
+	model: "deepseek-flash",
 	feedbackLanguage: "English",
 	liveCheck: true,
 	liveDelayMs: 2000,
@@ -117,7 +117,7 @@ export class SettingsTab extends PluginSettingTab {
 			.addDropdown((d) => d.addOptions({ "1500": "1,500 words", "2500": "2,500 words", "3500": "3,500 words", "5000": "5,000 words" })
 				.setValue(String(s.chapterWords)).onChange((v) => { s.chapterWords = Number(v); save(); }));
 		new Setting(el).setName("Fact-check AI chapters")
-			.setDesc("After the AI writes a chapter, a second pass checks every claim against your story bible, the earlier chapters and the plan, and fixes errors before the chapter is saved (up to 3 rounds). Costs about 2 to 4 extra requests per chapter. Anything it can't fix is listed in a warning box at the top of the chapter.")
+			.setDesc("After the AI writes a chapter, several readers check it against your story bible, the plan and the full text of the earlier chapters, and mistakes are repaired before it is saved. When \"Write all\" is done, the whole book is read once more and corrected. What can't be settled is listed for you.")
 			.addToggle((t) => t.setValue(s.verifyDrafts).onChange((v) => { s.verifyDrafts = v; save(); }));
 
 		new Setting(el).setName("Usage").setHeading();

@@ -1,7 +1,7 @@
-import { App, TFile, TFolder, normalizePath } from "obsidian";
-import { READ_LIMITS, ReadSize, fitNotes, fitSummaries, withoutFactsFrom } from "./context";
+import { App, TFile, TFolder, normalizePath, parseYaml } from "obsidian";
+import { READ_LIMITS, ReadSize, TEXT_LIMITS, fitNotes, fitSummaries, withoutFactsFrom } from "./context";
 import { separateBreaks } from "./book";
-import { arr, cut, obj, objs, planCallout, proseOnly, safeFileName, str as text } from "./text";
+import { plainSubject, sameEntry, arr, cut, obj, objs, planCallout, proseOnly, safeFileName, str as text } from "./text";
 
 // A story is a folder that contains a "Story Bible" folder:
 //   <Story>/Story.md                     overview, questions, ideas
@@ -56,6 +56,7 @@ export interface StoryContext {
 	names: string[];
 	earlier: string;   // summaries of earlier chapters
 	plan: string;      // this chapter's plan
+	outline: string;   // the plans of all chapters
 	later: string;     // the plans of the next chapters: what must NOT happen in this one yet
 }
 
@@ -73,8 +74,22 @@ async function outlinePlan(app: App, root: TFolder, chapter: TFile): Promise<str
 
 /** How much of the story is sent with a request (a setting: small models can't read a whole bible). */
 let readSize: ReadSize = "full";
-export const setReadSize = (s: ReadSize) => { readSize = READ_LIMITS[s] ? s : "full"; };
+let roomy = true;
+export const setReadSize = (s: ReadSize, big = true) => { readSize = READ_LIMITS[s] ? s : "full"; roomy = big; };
+/** How many characters of the book's own text fit a request. */
+export const contextText = () => TEXT_LIMITS[readSize][roomy ? "roomy" : "other"];
+
+/** Story.md for the writer: without the optional ideas and the import note, which are not part of the story. */
+const storyOnly = (t: string) => t.split(/^(?=## )/m).filter((s) => !/^## (?:Ideas|About this import|Chapters)\s*$/m.test(s.split("\n")[0])).join("").trim();
 export const readLimits = () => READ_LIMITS[readSize];
+
+/** A note's properties as they are in the note now. Obsidian's own cache is a moment behind, too late for a chapter that starts right after the last one was finished. */
+export async function propertiesOf(app: App, f: TFile): Promise<Record<string, unknown>> {
+	try {
+		const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(await app.vault.read(f));
+		return m ? obj(parseYaml(m[1])) : {};
+	} catch { return obj(app.metadataCache.getFileCache(f)?.frontmatter); }
+}
 
 export async function storyContext(app: App, root: TFolder, chapter: TFile | null, chapterText = "", withLater = false): Promise<StoryContext> {
 	const read = (f: TFile) => app.vault.cachedRead(f);
@@ -88,25 +103,33 @@ export async function storyContext(app: App, root: TFolder, chapter: TFile | nul
 	const earlier: string[] = [];
 	for (const f of chapterFiles(app, root)) {
 		if (chapter && f.path === chapter.path) break;
-		const sum = text(obj(app.metadataCache.getFileCache(f)?.frontmatter).summary);
+		const sum = text((await propertiesOf(app, f)).summary);
 		earlier.push(`${f.basename}: ${sum || "(no summary yet: run \"Finish chapter\" on it)"}`);
 	}
 	const limits = readLimits();
 	const imported = !!chapter && app.metadataCache.getFileCache(chapter)?.frontmatter?.imported === true;       // its outline entry was made from the chapter itself: not a plan
-	let later = "";
+	let later = "", outline = "";
 	if (chapter && withLater) {
 		const all = chapterFiles(app, root);
 		const at = all.findIndex((f) => f.path === chapter.path);
 		const next: string[] = [];
 		for (const f of all.slice(at + 1, at + 5)) {
 			const raw = await read(f);
-			const plan = planCallout(raw) || await outlinePlan(app, root, f) || text(obj(app.metadataCache.getFileCache(f)?.frontmatter).summary);
+			const plan = planCallout(raw) || await outlinePlan(app, root, f) || text((await propertiesOf(app, f)).summary);
 			if (plan.trim()) next.push(`${f.basename}: ${cut(plan.trim(), 1200)}`);
 		}
 		later = next.join("\n\n");
+		const plans: { title: string; text: string }[] = [];
+		for (const f of all) {
+			if (app.metadataCache.getFileCache(f)?.frontmatter?.imported === true) continue;
+			const plan = (planCallout(await read(f)) || await outlinePlan(app, root, f)).trim();
+			if (plan) plans.push({ title: f.basename, text: plan });
+		}
+		outline = fitNotes(plans, limits.earlier);
 	}
 	return {
-		overview: cut(overview, limits.overview),
+		overview: cut(chapter && withLater ? storyOnly(overview) : overview, limits.overview),
+		outline,
 		bible: fitNotes(parts, limits.bible),
 		names: bibleNames(app, root),
 		earlier: fitSummaries(earlier, limits.earlier),
@@ -135,6 +158,7 @@ async function ensureFolder(app: App, path: string): Promise<void> {
 }
 
 async function createUnique(app: App, folder: string, name: string, content: string): Promise<TFile> {
+	await ensureFolder(app, folder);
 	let n = 1;
 	let path = normalizePath(`${folder}/${safeFileName(name)}.md`);
 	while (app.vault.getAbstractFileByPath(path)) path = normalizePath(`${folder}/${safeFileName(name)} ${++n}.md`);
@@ -152,10 +176,12 @@ async function createIfMissing(app: App, folder: string, name: string, content: 
 
 /** The character, place, world and timeline notes of a bible, from the plan JSON the AI returns. Never overwrites. */
 async function writeBibleNotes(app: App, rootPath: string, plan: Record<string, unknown>): Promise<void> {
-	// characters
+	// built a second time, the AI may name things a little differently: what already has a note keeps that one
+	const before = (kind: string) => { const f = app.vault.getAbstractFileByPath(normalizePath(`${rootPath}/${BIBLE}/${kind}`)); return f instanceof TFolder ? mdFilesUnder(f).map((x) => x.basename) : []; };
+	const people = before("Characters"), places = before("Places");
 	for (const c of objs(plan.characters)) {
 		const name = str(c.name);
-		if (!name) continue;
+		if (!name || sameEntry(people, safeFileName(name), true)) continue;
 		const rel = list(c.relationships);
 		await createIfMissing(app, `${rootPath}/${BIBLE}/Characters`, name, [
 			"---", `role: ${yamlStr(str(c.role))}`, `age: ${yamlStr(str(c.age))}`, "---",
@@ -172,7 +198,7 @@ async function writeBibleNotes(app: App, rootPath: string, plan: Record<string, 
 	}
 	for (const p of objs(plan.places)) {
 		const name = str(p.name);
-		if (!name) continue;
+		if (!name || sameEntry(places, safeFileName(name), false)) continue;
 		await createIfMissing(app, `${rootPath}/${BIBLE}/Places`, name, `# ${name}\n\n${str(p.description)}\n\n## From the chapters\n`);
 	}
 	await createIfMissing(app, `${rootPath}/${BIBLE}`, "World", `# World and setting\n\n${list(plan.world).map((w) => `- ${w}`).join("\n")}\n\n## From the chapters\n`);
@@ -190,7 +216,8 @@ export async function writeStory(app: App, parent: string, plan: Record<string, 
 	for (const d of [BIBLE, `${BIBLE}/Characters`, `${BIBLE}/Places`, CHAPTERS]) await ensureFolder(app, `${rootPath}/${d}`);
 
 	const chapters = objs(plan.chapters).map((c, i) => ({
-		title: str(c.title), summary: str(c.summary), events: list(c.events), pov: str(c.pov), purpose: str(c.purpose), number: Number(c.number) || i + 1,
+		title: str(c.title), summary: str(c.summary), events: list(c.events), pov: str(c.pov), purpose: str(c.purpose), number: i + 1,
+		when: str(c.when), where: str(c.where), learns: list(c.learns), ends: str(c.ends),
 	}));
 	const pad = String(chapters.length).length < 2 ? 2 : String(chapters.length).length;
 	const chapterName = (c: { number: number; title?: string }) => `${String(c.number).padStart(pad, "0")} ${safeFileName(str(c.title) || `Chapter ${c.number}`)}`;
@@ -204,6 +231,11 @@ export async function writeStory(app: App, parent: string, plan: Record<string, 
 			`> [!plan]- Chapter plan`,
 			`> ${str(c.summary)}`,
 			...(list(c.events).length ? [">", ...list(c.events).map((e) => `> - ${e}`)] : []),
+			...(c.when || c.where || c.learns.length || c.ends ? [">"] : []),
+			...(c.when ? [`> **When:** ${c.when}`] : []),
+			...(c.where ? [`> **Where:** ${c.where}`] : []),
+			...(c.learns.length ? [`> **Who learns what:** ${c.learns.join("; ")}`] : []),
+			...(c.ends ? [`> **How it ends:** ${c.ends}`] : []),
 			...(c.pov ? [">", `> **Point of view:** ${str(c.pov)}`] : []),
 			...(c.purpose ? [`> **Why it matters:** ${str(c.purpose)}`] : []),
 		].join("\n");
@@ -220,6 +252,7 @@ export async function writeStory(app: App, parent: string, plan: Record<string, 
 		`**Point of view:** ${str(plan.pov)}  `,
 		`**Themes:** ${list(plan.themes).join(", ")}`, "",
 		"## Premise", str(plan.premise), "",
+		...(list(plan.truth).length ? ["## What really happened (the hidden story: only you and the AI see this)", list(plan.truth).map((t) => `- ${t}`).join("\n"), ""] : []),
 		"## Chapters", chapters.map((c) => `${c.number}. [[${chapterName(c)}|${str(c.title)}]]`).join("\n"), "",
 		"## Questions to decide", list(plan.questions).map((q) => `- [ ] ${q}`).join("\n"), "",
 		"## Ideas", ideas.map((i) => `- ${i}`).join("\n"), "",
@@ -229,14 +262,16 @@ export async function writeStory(app: App, parent: string, plan: Record<string, 
 
 /** Add a fact to the bible under "## From the chapters". Creates the character/place note if it's new. */
 export async function addFact(app: App, root: TFolder, fact: { subject: string; kind: string; fact: string }, chapter: TFile): Promise<string> {
+	fact = { ...fact, subject: plainSubject(fact.subject) };
 	const line = `- ${fact.fact.trim()} ([[${chapter.basename}]])`;
 	let target: TFile | null = null;
 	const kind = fact.kind === "place" ? "Places" : fact.kind === "character" ? "Characters" : null;
 	if (kind) {
 		const folder = `${root.path}/${BIBLE}/${kind}`;
 		await ensureFolder(app, folder);
-		const wanted = safeFileName(fact.subject).toLowerCase();
-		target = mdFilesUnder(child(app, root, `${BIBLE}/${kind}`)).find((f) => f.basename.toLowerCase() === wanted) ?? null;
+		const notes = mdFilesUnder(child(app, root, `${BIBLE}/${kind}`));
+		const same = sameEntry(notes.map((f) => f.basename), safeFileName(fact.subject), kind === "Characters");
+		target = notes.find((f) => f.basename === same) ?? null;
 		if (!target) target = await createUnique(app, folder, fact.subject, `# ${fact.subject.trim()}\n\n## From the chapters\n`);
 	} else {
 		const name = fact.kind === "timeline" ? "Timeline" : "World";

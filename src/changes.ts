@@ -14,6 +14,8 @@ export interface ChangeItem {
 	replacement: string;
 	reason: string;
 	state?: "applied" | "missing" | "overlap";
+	at?: number;          // where the passage stood when it was found: tells equal lines apart
+	renameFile?: boolean; // quote and replacement are the note's own name, not text inside it
 	kind?: string;        // a book review's label: bible, plan, misplaced, writing, repeat, handoff
 	manual?: boolean;     // no replacement: the author must decide (Show only)
 }
@@ -56,13 +58,16 @@ async function ensureFolders(app: App, path: string) {
 	}
 }
 
+/** Notes renamed since their changes were found: old path -> the note. */
+const renamed = new Map<string, TFile>();
+
 /** Apply changes to the notes, saving the original of each note once under "<story>/Backups/<stamp>/". */
 export async function applyChanges(app: App, root: TFolder, items: ChangeItem[], stamp: string): Promise<{ done: number; missing: number; overlap: number }> {
 	let done = 0, missing = 0, overlap = 0;
 	const byPath = new Map<string, ChangeItem[]>();
-	for (const i of items) if (i.state !== "applied" && !i.manual) byPath.set(i.path, [...(byPath.get(i.path) ?? []), i]);
+	for (const i of items) if (i.state !== "applied" && !i.manual && !i.renameFile) byPath.set(i.path, [...(byPath.get(i.path) ?? []), i]);
 	for (const [path, list] of byPath) {
-		const file = app.vault.getAbstractFileByPath(path);
+		const file = app.vault.getAbstractFileByPath(path) ?? renamed.get(path);
 		if (!(file instanceof TFile)) { list.forEach((i) => (i.state = "missing")); missing += list.length; continue; }
 		const backup = normalizePath(`${root.path}/${BACKUPS}/${stamp}/${path.startsWith(root.path + "/") ? path.slice(root.path.length + 1) : path}`);
 		if (!app.vault.getAbstractFileByPath(backup)) {
@@ -74,7 +79,7 @@ export async function applyChanges(app: App, root: TFolder, items: ChangeItem[],
 			// apply from the end so earlier positions don't move (changing a sentence must not lose a change to its paragraph)
 			const placed: { i: ChangeItem; from: number; to: number }[] = [];
 			for (const i of list) {
-				const r = findQuote(text, i.quote);
+				const r = findQuote(text, i.quote, i.at ?? 0);
 				if (!r) { i.state = "missing"; missing++; continue; }
 				placed.push({ i, from: r[0], to: r[1] });
 			}
@@ -91,6 +96,15 @@ export async function applyChanges(app: App, root: TFolder, items: ChangeItem[],
 			}
 			return text;
 		});
+	}
+	for (const i of items) {
+		if (!i.renameFile || i.state === "applied") continue;
+		const file = app.vault.getAbstractFileByPath(i.path) ?? renamed.get(i.path);
+		const to = file && normalizePath(`${file.parent?.path ?? ""}/${i.replacement}.md`);
+		if (!(file instanceof TFile) || !to || app.vault.getAbstractFileByPath(to)) { i.state = "missing"; missing++; continue; }
+		await app.fileManager.renameFile(file, to);
+		renamed.set(i.path, file);
+		i.state = "applied"; done++;
 	}
 	return { done, missing, overlap };
 }

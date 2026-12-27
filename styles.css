@@ -108,3 +108,11 @@
 	border-radius: var(--radius-s);
 	background: var(--background-secondary);
 }
+
+/* the plugin's own notes at the top of a chapter: kept short, scroll inside to read them, so the story starts on the first screen */
+.metadata-property[data-property-key="open-threads"] .metadata-property-value,
+.metadata-property[data-property-key="end-state"] .metadata-property-value,
+.metadata-property[data-property-key="summary"] .metadata-property-value { max-height: 3.4em; overflow-y: auto; }
+.metadata-property[data-property-key="open-threads"] .multi-select-container,
+.metadata-property[data-property-key="open-threads"] .metadata-property-value { align-items: flex-start; }
+button.sc-chip { max-width: 100%; height: auto; white-space: normal; text-align: left; }

@@ -2,10 +2,26 @@
 
 export type ReadSize = "full" | "medium" | "small";
 export const READ_LIMITS: Record<ReadSize, { overview: number; bible: number; earlier: number; entries: number }> = {
-	full: { overview: 8000, bible: 90000, earlier: 45000, entries: 14000 },
+	full: { overview: 20000, bible: 90000, earlier: 45000, entries: 14000 },
 	medium: { overview: 6000, bible: 40000, earlier: 20000, entries: 9000 },
 	small: { overview: 3000, bible: 12000, earlier: 7000, entries: 4000 },
 };
+
+/** How much of the book's own text (characters) goes with a request about a chapter. DeepSeek reads a million tokens and re-reads them almost for free; other models may not. */
+export const TEXT_LIMITS: Record<ReadSize, { roomy: number; other: number }> = { full: { roomy: 700000, other: 90000 }, medium: { roomy: 45000, other: 45000 }, small: { roomy: 9000, other: 9000 } };
+
+/**
+ * From which chapter on the full text fits the limit (the last one always counts). Moves in steps of five chapters, so the start of the request
+ * stays the same for a while and is served from the cache.
+ */
+export function chapterRange(sizes: number[], limit: number): number {
+	const total = (from: number) => sizes.slice(from).reduce((n, s) => n + s, 0);
+	if (total(0) <= limit) return 0;
+	for (let from = 5; from < sizes.length; from += 5) if (total(from) <= limit) return from;
+	let from = Math.max(0, sizes.length - 1);
+	while (from > 0 && total(from - 1) <= limit) from--;
+	return from;
+}
 
 /** The largest cap so that the sizes, each limited to the cap, add up to at most `budget`: short items stay whole, only long ones shrink. */
 export function fairCap(sizes: number[], budget: number): number {

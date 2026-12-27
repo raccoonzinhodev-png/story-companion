@@ -157,9 +157,20 @@ class Checker {
 	private waiting: { p: { from: number; text: string }; file: TFile | null }[] = [];
 	private gone = false;
 
-	checkAll() {
+	/** `left` counts the paragraphs still to do; `done` is called once, with how many of them could not be checked. */
+	checkAll(left: (n: number) => void, done: (failed: number) => void) {
 		this.dirty = [{ from: 0, to: this.view.state.doc.length }];
+		this.whole = { left, done, failed: 0 };
 		void this.run();
+	}
+	private whole: { left: (n: number) => void; done: (failed: number) => void; failed: number } | null = null;
+
+	private report() {
+		const w = this.whole, n = this.running + this.waiting.length;
+		if (!w) return;
+		if (n) { w.left(n); return; }
+		this.whole = null;
+		w.done(w.failed);
 	}
 
 	private applyCached() {
@@ -194,6 +205,7 @@ class Checker {
 			this.waiting.push({ p, file });
 		}
 		this.next();
+		this.report();
 	}
 
 	/** Start waiting paragraphs, a few at a time: a whole chapter sent at once gets refused, or drowns a local AI. */
@@ -213,21 +225,26 @@ class Checker {
 					const at = proseBlocks(this.view.state.doc.toString()).filter((x) => x.text === p.text).sort((x, y) => Math.abs(x.from - p.from) - Math.abs(y.from - p.from))[0];
 					if (at) this.place(at, issues);
 				})
-				.catch(() => { /* errors are reported by the host */ })
+				.catch(() => { if (this.whole) this.whole.failed++; /* the reason is shown by the host */ })
 				.finally(() => {
 					this.pending = this.pending.filter((x) => x !== p);
 					this.running--;
 					this.host.setBusy(this.running + this.waiting.length);
 					this.next();
+					this.report();
 				});
 		}
+		this.host.setBusy(this.running + this.waiting.length);          // paragraphs rewritten while they waited don't count any more
 	}
 
 	private place(b: Block, issues: PlacedIssue[]) {
 		this.view.dispatch({ effects: setIssuesIn.of({ from: b.from, to: b.to, issues: this.toLive(b, issues) }) });
 	}
 
-	destroy() { this.gone = true; this.waiting = []; if (this.timer !== null) window.clearTimeout(this.timer); }
+	destroy() {
+		this.gone = true; this.waiting = [];
+		const w = this.whole; this.whole = null; w?.done(-1);          // the note was closed
+		 if (this.timer !== null) window.clearTimeout(this.timer); }
 }
 
 export const checkerPlugin = ViewPlugin.define((view) => new Checker(view, hostRef!));

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyEdits, bibleAge, bibleColour, localChecks, mentioned, nameHints, passagesMentioning, toNumber } from "../src/verify.ts";
+import { ageTable, applyEdits, bibleAge, bibleColour, localChecks, mentioned, nameHints, toNumber } from "../src/verify.ts";
 import { findQuote } from "../src/text.ts";
 
 const mara = { name: "Mara Voss", text: '---\nrole: "protagonist"\nage: "17"\n---\n# Mara Voss\n\n**Appearance:** Tall, with green eyes and short dark-brown hair.' };
@@ -74,14 +74,7 @@ test("nameHints: a name one letter off is flagged, real words and known names ar
   assert.equal(nameHints("Tomas left. Tomb stones lay near the tomb.", entries).length, 0); // 'tomb' also lower case
 });
 
-test("passagesMentioning: the paragraphs naming someone plus the one after", () => {
-  const prose = "Mara ran.\n\nShe was tired.\n\nThe sea was grey.\n\nTom waited.\n\nNothing else.";
-  const r = passagesMentioning(prose, { name: "Mara Voss", text: "" });
-  assert.equal(r.count, 1);
-  assert.equal(r.text, "Mara ran.\n\nShe was tired.");
-});
-
-import { buildCorpus, partsOf, relatedEvidence, proofHolds, withoutFlipFlops, normalizeForProof, touchesInserted, validConflicts } from "../src/verify.ts";
+import { buildCorpus, relatedEvidence, proofHolds, normalizeForProof, validConflicts } from "../src/verify.ts";
 
 test("relatedEvidence finds the earlier sentence behind a contradicted detail", () => {
   const filler = Array.from({ length: 60 }, (_, i) => `On day ${i} the people of the town walked along the harbour road and talked about nothing in particular.`).join(" ");
@@ -92,14 +85,6 @@ test("relatedEvidence finds the earlier sentence behind a contradicted detail", 
   const ev = relatedEvidence(corpus, "Lena pulled the red blanket over her head and slammed the desk drawer shut.");
   assert.match(ev, /^\[01 Arrival\] There was a bed with a blue blanket/);
   assert.equal(relatedEvidence(corpus, "The harbour road was long and the town was quiet."), ""); // common words only: nothing
-});
-
-test("partsOf splits by whole paragraphs and keeps a short tail attached", () => {
-  const p = (n) => Array.from({ length: n }, () => "word").join(" ");
-  const parts = partsOf([p(400), p(400), p(400), p(50)].join("\n\n"), 700);
-  assert.equal(parts.length, 2);
-  assert.ok(parts[1].endsWith(p(50)));
-  assert.equal(partsOf(p(100)).length, 1);
 });
 
 test("proofHolds: a verbatim quote counts, a made-up one does not", () => {
@@ -117,24 +102,6 @@ test("proofHolds tolerates labels, quote marks and ellipses", () => {
   assert.equal(proofHolds("Relationships: ... grown daughter who thinks he builds windmills", material), true);
   assert.equal(proofHolds("the fourth man: 'Arc: From a silent presence on the board'", material), true);
   assert.equal(proofHolds("the Gardener: 'A grown daughter who has a golden retriever'", material), false);
-});
-
-test("withoutFlipFlops: an edit that puts back what a repair removed is held back", () => {
-  const before = [normalizeForProof('"The Gardener."')];
-  const r = withoutFlipFlops([
-    { quote: 'He smiled a little. "The Warden."', replacement: 'He smiled a little. "The Gardener."' },
-    { quote: "It rained.", replacement: "It poured down on the whole town." },
-  ], before);
-  assert.equal(r.contested, 1);
-  assert.equal(r.keep.length, 1);
-  assert.equal(r.keep[0].quote, "It rained.");
-});
-
-test("touchesInserted: an issue on text a repair just wrote goes to the author", () => {
-  const inserted = [normalizeForProof('He smiled a little. "The Warden."')];
-  const hit = touchesInserted([{ quote: "\u201cThe Warden.\u201d" }, { quote: "It rained all day long." }], inserted);
-  assert.equal(hit.length, 1);
-  assert.equal(touchesInserted([{ quote: "ok" }], inserted).length, 0);
 });
 
 test("validConflicts keeps only conflicts whose both sides quote the notes", () => {
@@ -159,4 +126,15 @@ test("relatedEvidence only uses chapters before the one being reviewed", () => {
   const q = "The lamp room smelled of burnt sugar.";
   assert.equal(relatedEvidence(corpus, q, 40, 9000, 1), "");                  // chapter 02 is not "earlier" than chapter 02
   assert.match(relatedEvidence(corpus, q, 40, 9000, 3), /^\[02\] The lamp room smelled of paraffin/);
+});
+
+test("ageTable works out who was how old when", () => {
+  const p = (name, age) => ({ name, text: `---\nage: "${age}"\n---\n# ${name}` });
+  const t = ageTable([p("Nell", 42), p("Danny", 38), p("Sam", 28), p("Tom", "65 at death in 2019")], "# Timeline\n\n- **Winter 1995**: Tom leaves.\n- **2001**: Nell leaves.\n- **Jan 2024**: The recipe.\n- **Day 1**: They arrive.\n- **2030**: Later.");
+  assert.match(t, /- 1995: Nell 13, Danny 9, Sam not born yet/);
+  assert.match(t, /- 2001: Nell 19, Danny 15, Sam 5/);
+  assert.match(t, /- now \(2024\): Nell 42, Danny 38, Sam 28$/);
+  assert.doesNotMatch(t, /Tom|2030/);
+  assert.match(ageTable([p("Maja", 20)], "- **Eleven years before Day 1**: The ward."), /eleven years before the story: Maja 9/);
+  assert.equal(ageTable([p("Maja", 20)], "- **Day 1**: Morning."), "");
 });
